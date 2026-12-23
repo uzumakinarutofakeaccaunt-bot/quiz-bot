@@ -9,7 +9,7 @@ from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler, ContextTypes,
 )
 
-from db import Game, GamePlayer, Question, Quiz, is_admin, session_scope
+from db import Game, GamePlayer, Question, Quiz, User, is_admin, session_scope
 
 
 # ---------- Состояние игры ----------
@@ -42,6 +42,23 @@ class GameState:
 
 
 # ---------- Запросы к БД ----------
+
+async def ensure_user(tg_user) -> None:
+    try:
+        async with session_scope() as s:
+            user = await s.scalar(select(User).where(User.tg_id == tg_user.id))
+            if user is None:
+                s.add(User(
+                    tg_id=tg_user.id,
+                    username=tg_user.username,
+                    first_name=tg_user.first_name,
+                ))
+            else:
+                user.username = tg_user.username
+                user.first_name = tg_user.first_name
+    except Exception as e:
+        print(f"[ensure_user] error: {e}", flush=True)
+
 
 async def _list_quizzes():
     async with session_scope() as s:
@@ -150,6 +167,7 @@ def _top_quizzes_kb(quizzes) -> InlineKeyboardMarkup:
 # ---------- /quiz ----------
 
 async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await ensure_user(update.effective_user)
     quizzes = await _list_quizzes()
     if not quizzes:
         await update.message.reply_text("Квизов пока нет. Админ должен загрузить Excel.")
@@ -199,6 +217,8 @@ async def on_quiz_go(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not quiz or not quiz["questions"]:
         await q.message.edit_text("Квиз недоступен.")
         return
+
+    await ensure_user(update.effective_user)
 
     state = GameState(
         chat_id=chat_id,
@@ -255,6 +275,14 @@ async def _question_timer(context: ContextTypes.DEFAULT_TYPE, state: GameState) 
     await _reveal(context, state)
 
 
+async def _delayed_reveal(context: ContextTypes.DEFAULT_TYPE, state: GameState,
+                          delay: float = 0.8) -> None:
+    await asyncio.sleep(delay)
+    if state.finished or state.revealing:
+        return
+    await _reveal(context, state)
+
+
 # ---------- Ответ игрока ----------
 
 async def on_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -277,6 +305,8 @@ async def on_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await q.answer("Вы уже ответили на этот вопрос", show_alert=True)
         return
 
+    await ensure_user(update.effective_user)
+
     time_ms = int((time.monotonic() - state.question_started_at) * 1000)
     state.answered.add(tg_id)
     state.current_answers[tg_id] = (chosen, time_ms)
@@ -287,6 +317,12 @@ async def on_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         state.players[tg_id] = PlayerState(tg_id=tg_id, display_name=name)
 
     await q.answer("Принято ✅")
+
+    # В личке (соло) не ждём полный таймер — закрываем вопрос через 0.8с
+    if state.chat_id > 0:
+        if state.timer_task and not state.timer_task.done():
+            state.timer_task.cancel()
+        asyncio.create_task(_delayed_reveal(context, state, delay=0.8))
 
 
 # ---------- Показ правильного ответа ----------
@@ -378,7 +414,7 @@ async def _finish(context: ContextTypes.DEFAULT_TYPE, state: GameState) -> None:
     context.chat_data.pop("game", None)
 
 
-# ---------- /stop ----------
+# ---------- /stop и /skip ----------
 
 async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     state: GameState | None = context.chat_data.get("game")
@@ -396,6 +432,22 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         state.timer_task.cancel()
     context.chat_data.pop("game", None)
     await update.message.reply_text("🛑 Квиз остановлен.")
+
+
+async def cmd_skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    state: GameState | None = context.chat_data.get("game")
+    if not state or state.finished or state.revealing:
+        await update.message.reply_text("Нет активного вопроса.")
+        return
+
+    user_id = update.effective_user.id
+    if user_id != state.started_by and not is_admin(user_id):
+        await update.message.reply_text("Пропустить вопрос может только запустивший или админ.")
+        return
+
+    if state.timer_task and not state.timer_task.done():
+        state.timer_task.cancel()
+    await _reveal(context, state)
 
 
 # ---------- /top ----------
@@ -471,6 +523,7 @@ async def _show_top(message, quiz_id: int, edit: bool) -> None:
 def register_game_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("quiz", cmd_quiz))
     app.add_handler(CommandHandler("stop", cmd_stop))
+    app.add_handler(CommandHandler("skip", cmd_skip))
     app.add_handler(CommandHandler("top", cmd_top))
     app.add_handler(CallbackQueryHandler(on_quiz_start, pattern=r"^quiz_start:"))
     app.add_handler(CallbackQueryHandler(on_quiz_go, pattern=r"^quiz_go:"))
