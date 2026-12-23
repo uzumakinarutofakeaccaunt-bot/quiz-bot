@@ -85,13 +85,13 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await _reply(update, f"Квиз «{text}» уже существует. Перезаписать? (да/нет)")
             return
 
-        await _save_and_finish(update, context, text, overwrite=False)
+        await _save_and_finish(update, context, text)
         return
 
     if awaiting == "upload_overwrite":
         if text.lower() in ("да", "yes", "y", "д"):
             title = context.user_data["pending_title"]
-            await _save_and_finish(update, context, title, overwrite=True)
+            await _save_and_finish(update, context, title)
         elif text.lower() in ("нет", "no", "n", "н"):
             context.user_data.clear()
             await _reply(update, "Отменено.")
@@ -101,24 +101,20 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def _save_and_finish(
     update: Update, context: ContextTypes.DEFAULT_TYPE,
-    title: str, overwrite: bool,
+    title: str,
 ) -> None:
     questions = context.user_data.get("pending_questions") or []
     tg_id = update.effective_user.id
 
     try:
         async with session_scope() as s:
-            existing = await s.scalar(select(Quiz).where(Quiz.title == title))
-            time_per_q = existing.time_per_question if existing else DEFAULT_TIME_PER_QUESTION
-
-            if existing:
-                # Удаляем старые вопросы и сам квиз
-                await s.execute(delete(Question).where(Question.quiz_id == existing.id))
-                await s.execute(delete(Quiz).where(Quiz.id == existing.id))
+            # Удаляем все старые квизы и их вопросы
+            await s.execute(delete(Question))
+            await s.execute(delete(Quiz))
 
             quiz = Quiz(
                 title=title,
-                time_per_question=time_per_q,
+                time_per_question=DEFAULT_TIME_PER_QUESTION,
                 created_by_tg_id=tg_id,
             )
             s.add(quiz)
@@ -128,6 +124,7 @@ async def _save_and_finish(
                 s.add(Question(quiz_id=quiz.id, position=i, **q))
             await s.flush()
             quiz_id = quiz.id
+            time_per_q = quiz.time_per_question
     except Exception as e:
         context.user_data.clear()
         await _reply(update, f"❌ Ошибка сохранения: {e}")
@@ -137,7 +134,8 @@ async def _save_and_finish(
     await _reply(
         update,
         f"✅ Квиз «{title}» сохранён (id={quiz_id}), вопросов: {len(questions)}, "
-        f"время на вопрос: {time_per_q}с.",
+        f"время на вопрос: {time_per_q}с.\n"
+        "Предыдущие квизы удалены.",
     )
 
 
