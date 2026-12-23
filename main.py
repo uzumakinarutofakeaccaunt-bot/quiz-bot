@@ -25,10 +25,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(
             "👋 Бот запущен!\n\n"
             "🎮 Игра:\n"
-            "/quiz — выбрать квиз и начать игру\n"
+            "/quiz — выбрать квиз и начать игру (админ чата / админ бота)\n"
             "/top — таблица лидеров\n"
             "/skip — завершить текущий вопрос\n"
             "/stop — остановить игру\n\n"
+            "🧵 Настройка ветки в группе:\n"
+            "/set_topic — привязать текущую ветку для квизов\n"
+            "/unset_topic — снять привязку\n\n"
             "📥 Загрузка файлом:\n"
             "/upload — загрузить Excel с вопросами\n"
             "/template — скачать шаблон Excel\n"
@@ -46,9 +49,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     else:
         await update.message.reply_text(
             "👋 Привет! Команды:\n"
-            "/quiz — выбрать квиз и начать игру\n"
+            "/quiz — выбрать квиз (запуск: админ чата в отведённой ветке)\n"
             "/top — таблица лидеров\n"
-            "/stop — остановить текущую игру"
+            "/stop — остановить текущую игру\n\n"
+            "Если ты админ группы и хочешь привязать ветку для квизов — отправь в нужной ветке:\n"
+            "/set_topic — привязать эту ветку\n"
+            "/unset_topic — снять привязку"
         )
 
 
