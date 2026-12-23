@@ -137,7 +137,13 @@ class GamePlayer(Base):
     score: Mapped[int] = mapped_column(Integer, default=0)
     total_time_ms: Mapped[int] = mapped_column(Integer, default=0)
 
-
+class ChatTopic(Base):
+    __tablename__ = "chat_topics"
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    thread_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    set_by_tg_id: Mapped[int] = mapped_column(BigInteger)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    
 async def init_db() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
