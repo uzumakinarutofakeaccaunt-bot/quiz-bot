@@ -520,31 +520,16 @@ async def _reveal(context: ContextTypes.DEFAULT_TYPE, state: GameState) -> None:
     correct = q["correct"]
     options = [q["option1"], q["option2"], q["option3"], q["option4"]]
 
-    winners = []
     for tg_id, (chosen, ms) in state.current_answers.items():
         if chosen == correct:
             p = state.players[tg_id]
             p.score += 1
             p.total_time_ms += ms
-            winners.append((tg_id, ms))
-
-    lines = [
-        f"❓ Вопрос {state.current_idx + 1}/{len(state.questions)} — итог",
-        f"✅ Правильный ответ: {correct}. {options[correct - 1]}",
-        "",
-    ]
-    if winners:
-        winners.sort(key=lambda x: x[1])
-        lines.append("🏆 Успели правильно:")
-        for tg_id, ms in winners[:10]:
-            lines.append(f"• {state.players[tg_id].display_name} — {ms/1000:.1f}с")
-    else:
-        lines.append("😕 Никто не ответил правильно.")
 
     await context.bot.send_message(
         chat_id=state.chat_id,
         message_thread_id=state.thread_id,
-        text="\n".join(lines),
+        text=f"✅ Правильный ответ: {correct}. {options[correct - 1]}",
     )
 
     await asyncio.sleep(3)
@@ -582,9 +567,7 @@ async def _finish(context: ContextTypes.DEFAULT_TYPE, state: GameState) -> None:
         medals = {1: "🥇", 2: "🥈", 3: "🥉"}
         for i, p in enumerate(players[:15], start=1):
             m = medals.get(i, f"{i}.")
-            lines.append(
-                f"{m} {p.display_name} — {p.score} очк. · {p.total_time_ms/1000:.1f}с"
-            )
+            lines.append(f"{m} {p.display_name} — {p.score} очк.")
 
     await context.bot.send_message(
         chat_id=state.chat_id,
@@ -698,9 +681,9 @@ async def _show_top(message, quiz_id: int, edit: bool) -> None:
                 lines = [f"🏆 Топ-10 · «{quiz.title}»", ""]
                 medals = {1: "🥇", 2: "🥈", 3: "🥉"}
                 for i, row in enumerate(rows, start=1):
-                    _, name, score, ms = row
+                    _, name, score, _ms = row
                     m = medals.get(i, f"{i}.")
-                    lines.append(f"{m} {name} — {score} очк. · {ms/1000:.1f}с")
+                    lines.append(f"{m} {name} — {score} очк.")
                 text_out = "\n".join(lines)
 
     if edit:
