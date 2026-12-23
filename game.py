@@ -276,6 +276,12 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("Квизов пока нет. Админ должен загрузить Excel.")
         return
 
+    # Удаляем сообщение с командой /quiz
+    try:
+        await update.message.delete()
+    except BadRequest:
+        pass
+
     await _start_quiz(update, context, quiz["id"], thread_id, old_message=None)
 
 
