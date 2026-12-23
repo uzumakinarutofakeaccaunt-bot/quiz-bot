@@ -3,13 +3,18 @@ import time
 from dataclasses import dataclass, field
 
 from sqlalchemy import func, select, text
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    ChatMember, InlineKeyboardButton, InlineKeyboardMarkup, Update,
+)
 from telegram.error import BadRequest
 from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler, ContextTypes,
 )
 
-from db import Game, GamePlayer, Question, Quiz, User, is_admin, session_scope
+from db import (
+    ChatTopic, Game, GamePlayer, Question, Quiz, User,
+    is_admin, session_scope,
+)
 
 
 # ---------- Состояние игры ----------
@@ -30,6 +35,7 @@ class GameState:
     questions: list[dict]
     time_per_question: int
     started_by: int
+    thread_id: int | None = None
     current_idx: int = 0
     message_id: int | None = None
     question_started_at: float = 0.0
@@ -39,6 +45,52 @@ class GameState:
     timer_task: asyncio.Task | None = None
     revealing: bool = False
     finished: bool = False
+
+
+# ---------- Проверки прав и ветки ----------
+
+async def _is_chat_admin_or_bot_admin(update: Update) -> bool:
+    user = update.effective_user
+    chat = update.effective_chat
+    if user is None or chat is None:
+        return False
+    if is_admin(user.id):
+        return True
+    if chat.type == "private":
+        return False
+    try:
+        member = await chat.get_member(user.id)
+        return member.status in (ChatMember.ADMINISTRATOR, ChatMember.OWNER)
+    except Exception as e:
+        print(f"[chat_admin_check] error: {e}", flush=True)
+        return False
+
+
+async def get_chat_topic(chat_id: int) -> tuple[bool, int | None]:
+    async with session_scope() as s:
+        row = await s.scalar(select(ChatTopic).where(ChatTopic.chat_id == chat_id))
+        if row is None:
+            return False, None
+        return True, row.thread_id
+
+
+async def set_chat_topic(chat_id: int, thread_id: int | None, tg_id: int) -> None:
+    async with session_scope() as s:
+        row = await s.scalar(select(ChatTopic).where(ChatTopic.chat_id == chat_id))
+        if row is None:
+            s.add(ChatTopic(chat_id=chat_id, thread_id=thread_id, set_by_tg_id=tg_id))
+        else:
+            row.thread_id = thread_id
+            row.set_by_tg_id = tg_id
+
+
+async def clear_chat_topic(chat_id: int) -> bool:
+    async with session_scope() as s:
+        row = await s.scalar(select(ChatTopic).where(ChatTopic.chat_id == chat_id))
+        if row is None:
+            return False
+        await s.delete(row)
+        return True
 
 
 # ---------- Запросы к БД ----------
@@ -164,10 +216,74 @@ def _top_quizzes_kb(quizzes) -> InlineKeyboardMarkup:
     ])
 
 
+# ---------- /set_topic и /unset_topic ----------
+
+async def cmd_set_topic(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    if chat.type == "private":
+        await update.message.reply_text("Команда работает только в группах/супергруппах.")
+        return
+    if not await _is_chat_admin_or_bot_admin(update):
+        await update.message.reply_text("Только администратор чата может настроить ветку.")
+        return
+
+    thread_id = update.effective_message.message_thread_id
+    await set_chat_topic(chat.id, thread_id, update.effective_user.id)
+
+    if thread_id is None:
+        await update.message.reply_text(
+            "✅ Квизы в этом чате привязаны к текущей ветке (общий чат / General).\n"
+            "Если нужна отдельная ветка — зайди в неё и отправь /set_topic ещё раз."
+        )
+    else:
+        await update.message.reply_text(
+            f"✅ Квизы в этом чате привязаны к этой ветке (thread_id={thread_id})."
+        )
+
+
+async def cmd_unset_topic(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    if chat.type == "private":
+        return
+    if not await _is_chat_admin_or_bot_admin(update):
+        await update.message.reply_text("Только администратор чата.")
+        return
+    ok = await clear_chat_topic(chat.id)
+    await update.message.reply_text(
+        "Привязка ветки удалена." if ok else "Привязки для этого чата не было."
+    )
+
+
 # ---------- /quiz ----------
 
 async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await ensure_user(update.effective_user)
+    chat = update.effective_chat
+    user = update.effective_user
+
+    if chat.type == "private":
+        if not is_admin(user.id):
+            await update.message.reply_text("В личке запускать квиз может только админ бота.")
+            return
+    else:
+        if not await _is_chat_admin_or_bot_admin(update):
+            await update.message.reply_text("Запускать квиз может только администратор чата.")
+            return
+
+        current_thread = update.effective_message.message_thread_id
+        found, allowed_thread = await get_chat_topic(chat.id)
+        if not found:
+            await update.message.reply_text(
+                "В этом чате ещё не настроена ветка для квизов.\n"
+                "Админ чата должен зайти в нужную ветку и отправить /set_topic."
+            )
+            return
+        if current_thread != allowed_thread:
+            await update.message.reply_text(
+                "Квизы разрешено запускать только в специально отведённой ветке."
+            )
+            return
+
     quizzes = await _list_quizzes()
     if not quizzes:
         await update.message.reply_text("Квизов пока нет. Админ должен загрузить Excel.")
@@ -177,6 +293,23 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def on_quiz_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
+    chat = update.effective_chat
+    user = update.effective_user
+
+    if chat.type == "private":
+        if not is_admin(user.id):
+            await q.answer("Только админ бота", show_alert=True)
+            return
+    else:
+        if not await _is_chat_admin_or_bot_admin(update):
+            await q.answer("Только администратор чата может запускать квиз", show_alert=True)
+            return
+        current_thread = update.effective_message.message_thread_id
+        found, allowed_thread = await get_chat_topic(chat.id)
+        if not found or current_thread != allowed_thread:
+            await q.answer("Эта ветка не активна для квизов", show_alert=True)
+            return
+
     await q.answer()
     quiz_id = int(q.data.split(":")[1])
     quiz = await _load_quiz(quiz_id)
@@ -198,14 +331,40 @@ async def on_quiz_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def on_quiz_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
+    chat = update.effective_chat
+    if chat.type != "private" and not await _is_chat_admin_or_bot_admin(update):
+        await q.answer("Только администратор чата", show_alert=True)
+        return
     await q.answer()
     await q.message.edit_text("Отменено.")
 
 
 async def on_quiz_go(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
+    chat = update.effective_chat
+    user = update.effective_user
+    chat_id = chat.id
+
+    if chat.type == "private":
+        if not is_admin(user.id):
+            await q.answer("Только админ бота", show_alert=True)
+            return
+        thread_id = None
+    else:
+        if not await _is_chat_admin_or_bot_admin(update):
+            await q.answer("Запускать квиз может только администратор чата", show_alert=True)
+            return
+        current_thread = update.effective_message.message_thread_id
+        found, allowed_thread = await get_chat_topic(chat_id)
+        if not found:
+            await q.answer("Ветка для квизов не настроена. Используйте /set_topic", show_alert=True)
+            return
+        if current_thread != allowed_thread:
+            await q.answer("Квизы разрешены только в отведённой ветке", show_alert=True)
+            return
+        thread_id = current_thread
+
     await q.answer()
-    chat_id = update.effective_chat.id
 
     existing = context.chat_data.get("game")
     if existing and not existing.finished:
@@ -227,6 +386,7 @@ async def on_quiz_go(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         questions=quiz["questions"],
         time_per_question=quiz["time_per_question"],
         started_by=update.effective_user.id,
+        thread_id=thread_id,
     )
     context.chat_data["game"] = state
 
@@ -251,6 +411,7 @@ async def _show_question(context: ContextTypes.DEFAULT_TYPE, state: GameState) -
     options = [q["option1"], q["option2"], q["option3"], q["option4"]]
     msg = await context.bot.send_message(
         chat_id=state.chat_id,
+        message_thread_id=state.thread_id,
         text=(
             f"❓ Вопрос {state.current_idx + 1}/{len(state.questions)}\n\n"
             f"{q['text']}\n\n⏱ {state.time_per_question}с"
@@ -409,7 +570,11 @@ async def _finish(context: ContextTypes.DEFAULT_TYPE, state: GameState) -> None:
                 f"{m} {p.display_name} — {p.score} очк. · {p.total_time_ms/1000:.1f}с"
             )
 
-    await context.bot.send_message(chat_id=state.chat_id, text="\n".join(lines))
+    await context.bot.send_message(
+        chat_id=state.chat_id,
+        message_thread_id=state.thread_id,
+        text="\n".join(lines),
+    )
     await _persist_game(state, players)
     context.chat_data.pop("game", None)
 
@@ -522,6 +687,8 @@ async def _show_top(message, quiz_id: int, edit: bool) -> None:
 
 def register_game_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("quiz", cmd_quiz))
+    app.add_handler(CommandHandler("set_topic", cmd_set_topic))
+    app.add_handler(CommandHandler("unset_topic", cmd_unset_topic))
     app.add_handler(CommandHandler("stop", cmd_stop))
     app.add_handler(CommandHandler("skip", cmd_skip))
     app.add_handler(CommandHandler("top", cmd_top))
