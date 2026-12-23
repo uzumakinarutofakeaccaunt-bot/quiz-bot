@@ -4,11 +4,12 @@ from dataclasses import dataclass, field
 
 from sqlalchemy import func, select, text
 from telegram import (
-    ChatMember, InlineKeyboardButton, InlineKeyboardMarkup, Update,
+    ChatMember, InlineKeyboardButton, InlineKeyboardMarkup, Poll, Update,
 )
 from telegram.error import BadRequest
 from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler, ContextTypes,
+    PollAnswerHandler,
 )
 
 from db import (
@@ -38,6 +39,7 @@ class GameState:
     thread_id: int | None = None
     current_idx: int = 0
     message_id: int | None = None
+    poll_id: str | None = None
     question_started_at: float = 0.0
     answered: set[int] = field(default_factory=set)
     current_answers: dict[int, tuple[int, int]] = field(default_factory=dict)
@@ -199,13 +201,6 @@ def _confirm_kb(quiz_id: int, q_count: int, sec: int) -> InlineKeyboardMarkup:
             callback_data=f"quiz_go:{quiz_id}",
         )],
         [InlineKeyboardButton("❌ Отмена", callback_data="quiz_cancel")],
-    ])
-
-
-def _question_kb(question_id: int, options: list[str]) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"{i}. {opt}"[:64], callback_data=f"ans:{question_id}:{i}")]
-        for i, opt in enumerate(options, start=1)
     ])
 
 
@@ -402,27 +397,48 @@ async def on_quiz_go(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await _show_question(context, state)
 
 
-# ---------- Показ вопроса ----------
+# ---------- Показ вопроса (нативный Telegram Quiz Poll) ----------
 
 async def _show_question(context: ContextTypes.DEFAULT_TYPE, state: GameState) -> None:
     if state.finished:
         return
+
     q = state.questions[state.current_idx]
-    options = [q["option1"], q["option2"], q["option3"], q["option4"]]
-    msg = await context.bot.send_message(
+    raw_options = [q["option1"], q["option2"], q["option3"], q["option4"]]
+    poll_options = [opt[:100] for opt in raw_options]
+
+    prefix = f"Вопрос {state.current_idx + 1}/{len(state.questions)}: "
+    max_q_len = 300 - len(prefix)
+    q_text = q["text"]
+    if len(q_text) > max_q_len:
+        q_text = q_text[: max_q_len - 1] + "…"
+    question_text = prefix + q_text
+
+    correct_idx = q["correct"] - 1
+    explanation = f"Правильный ответ: {poll_options[correct_idx]}"[:200]
+
+    msg = await context.bot.send_poll(
         chat_id=state.chat_id,
         message_thread_id=state.thread_id,
-        text=(
-            f"❓ Вопрос {state.current_idx + 1}/{len(state.questions)}\n\n"
-            f"{q['text']}\n\n⏱ {state.time_per_question}с"
-        ),
-        reply_markup=_question_kb(q["id"], options),
+        question=question_text,
+        options=poll_options,
+        type=Poll.QUIZ,
+        correct_option_id=correct_idx,
+        is_anonymous=False,
+        open_period=state.time_per_question,
+        explanation=explanation,
     )
+
     state.message_id = msg.message_id
+    state.poll_id = msg.poll.id
     state.question_started_at = time.monotonic()
     state.answered = set()
     state.current_answers = {}
     state.revealing = False
+
+    poll_map = context.bot_data.setdefault("poll_map", {})
+    poll_map[msg.poll.id] = state
+
     state.timer_task = asyncio.create_task(_question_timer(context, state))
 
 
@@ -436,77 +452,73 @@ async def _question_timer(context: ContextTypes.DEFAULT_TYPE, state: GameState) 
     await _reveal(context, state)
 
 
-async def _delayed_reveal(context: ContextTypes.DEFAULT_TYPE, state: GameState,
-                          delay: float = 0.8) -> None:
+async def _delayed_reveal(
+    context: ContextTypes.DEFAULT_TYPE, state: GameState, delay: float = 0.8
+) -> None:
     await asyncio.sleep(delay)
     if state.finished or state.revealing:
         return
     await _reveal(context, state)
 
 
-# ---------- Ответ игрока ----------
+# ---------- Ответ игрока (PollAnswer) ----------
 
-async def on_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    state: GameState | None = context.chat_data.get("game")
+async def on_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    answer = update.poll_answer
+    if not answer or not answer.user or not answer.option_ids:
+        return
+
+    poll_map = context.bot_data.get("poll_map") or {}
+    state: GameState | None = poll_map.get(answer.poll_id)
     if not state or state.finished or state.revealing:
-        await q.answer("Игра не активна или время вышло", show_alert=True)
         return
 
-    _, qid_s, chosen_s = q.data.split(":")
-    qid = int(qid_s)
-    chosen = int(chosen_s)
-
-    if qid != state.questions[state.current_idx]["id"]:
-        await q.answer("Этот вопрос уже прошёл", show_alert=True)
-        return
-
-    tg_id = update.effective_user.id
+    tg_id = answer.user.id
     if tg_id in state.answered:
-        await q.answer("Вы уже ответили на этот вопрос", show_alert=True)
         return
 
-    await ensure_user(update.effective_user)
-
+    chosen = answer.option_ids[0] + 1
     time_ms = int((time.monotonic() - state.question_started_at) * 1000)
     state.answered.add(tg_id)
     state.current_answers[tg_id] = (chosen, time_ms)
 
     if tg_id not in state.players:
-        u = update.effective_user
+        u = answer.user
         name = u.full_name or (f"@{u.username}" if u.username else str(tg_id))
         state.players[tg_id] = PlayerState(tg_id=tg_id, display_name=name)
 
-    await q.answer("Принято ✅")
+    await ensure_user(answer.user)
 
-    # В личке (соло) не ждём полный таймер — закрываем вопрос через 0.8с
+    # В личке (соло) не ждём полный таймер — закрываем вопрос через ~0.8с
     if state.chat_id > 0:
         if state.timer_task and not state.timer_task.done():
             state.timer_task.cancel()
         asyncio.create_task(_delayed_reveal(context, state, delay=0.8))
 
 
-# ---------- Показ правильного ответа ----------
+# ---------- Итог вопроса ----------
 
 async def _reveal(context: ContextTypes.DEFAULT_TYPE, state: GameState) -> None:
     if state.finished or state.revealing:
         return
     state.revealing = True
 
+    poll_map = context.bot_data.get("poll_map")
+    if state.poll_id and poll_map:
+        poll_map.pop(state.poll_id, None)
+
+    if state.message_id:
+        try:
+            await context.bot.stop_poll(
+                chat_id=state.chat_id,
+                message_id=state.message_id,
+            )
+        except BadRequest:
+            pass
+
     q = state.questions[state.current_idx]
     correct = q["correct"]
     options = [q["option1"], q["option2"], q["option3"], q["option4"]]
-
-    lines = [
-        f"❓ Вопрос {state.current_idx + 1}/{len(state.questions)}",
-        "",
-        q["text"],
-        "",
-    ]
-    for i, opt in enumerate(options, start=1):
-        mark = "✅" if i == correct else "▫️"
-        lines.append(f"{mark} {i}. {opt}")
-    lines.append("")
 
     winners = []
     for tg_id, (chosen, ms) in state.current_answers.items():
@@ -516,24 +528,24 @@ async def _reveal(context: ContextTypes.DEFAULT_TYPE, state: GameState) -> None:
             p.total_time_ms += ms
             winners.append((tg_id, ms))
 
+    lines = [
+        f"❓ Вопрос {state.current_idx + 1}/{len(state.questions)} — итог",
+        f"✅ Правильный ответ: {correct}. {options[correct - 1]}",
+        "",
+    ]
     if winners:
         winners.sort(key=lambda x: x[1])
-        lines.append("🏆 Правильно ответили:")
-        for tg_id, ms in winners:
+        lines.append("🏆 Успели правильно:")
+        for tg_id, ms in winners[:10]:
             lines.append(f"• {state.players[tg_id].display_name} — {ms/1000:.1f}с")
     else:
         lines.append("😕 Никто не ответил правильно.")
 
-    if state.message_id:
-        try:
-            await context.bot.edit_message_text(
-                chat_id=state.chat_id,
-                message_id=state.message_id,
-                text="\n".join(lines),
-                reply_markup=InlineKeyboardMarkup([]),
-            )
-        except BadRequest:
-            pass
+    await context.bot.send_message(
+        chat_id=state.chat_id,
+        message_thread_id=state.thread_id,
+        text="\n".join(lines),
+    )
 
     await asyncio.sleep(3)
     if state.finished:
@@ -553,6 +565,10 @@ async def _finish(context: ContextTypes.DEFAULT_TYPE, state: GameState) -> None:
     if state.finished:
         return
     state.finished = True
+
+    poll_map = context.bot_data.get("poll_map")
+    if state.poll_id and poll_map:
+        poll_map.pop(state.poll_id, None)
 
     players = sorted(
         state.players.values(),
@@ -595,6 +611,19 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     state.finished = True
     if state.timer_task and not state.timer_task.done():
         state.timer_task.cancel()
+
+    poll_map = context.bot_data.get("poll_map")
+    if state.poll_id and poll_map:
+        poll_map.pop(state.poll_id, None)
+
+    if state.message_id:
+        try:
+            await context.bot.stop_poll(
+                chat_id=state.chat_id, message_id=state.message_id
+            )
+        except BadRequest:
+            pass
+
     context.chat_data.pop("game", None)
     await update.message.reply_text("🛑 Квиз остановлен.")
 
@@ -695,5 +724,5 @@ def register_game_handlers(app: Application) -> None:
     app.add_handler(CallbackQueryHandler(on_quiz_start, pattern=r"^quiz_start:"))
     app.add_handler(CallbackQueryHandler(on_quiz_go, pattern=r"^quiz_go:"))
     app.add_handler(CallbackQueryHandler(on_quiz_cancel, pattern=r"^quiz_cancel$"))
-    app.add_handler(CallbackQueryHandler(on_answer, pattern=r"^ans:"))
     app.add_handler(CallbackQueryHandler(on_top_pick, pattern=r"^top:"))
+    app.add_handler(PollAnswerHandler(on_poll_answer))
