@@ -45,6 +45,7 @@ class GameState:
     current_answers: dict[int, tuple[int, int]] = field(default_factory=dict)
     players: dict[int, PlayerState] = field(default_factory=dict)
     timer_task: asyncio.Task | None = None
+    current_timer_sleep: float = 20.0
     revealing: bool = False
     finished: bool = False
 
@@ -428,6 +429,11 @@ async def _show_question(context: ContextTypes.DEFAULT_TYPE, state: GameState) -
     correct_idx = q["correct"] - 1
     explanation = f"Правильный ответ: {poll_options[correct_idx]}"[:200]
 
+    # Компенсируем сетевую задержку: на клиенте таймер стартует с нужного значения
+    extra = 4
+    open_period = max(5, min(600, state.time_per_question + extra))
+
+    t0 = time.monotonic()
     msg = await context.bot.send_poll(
         chat_id=state.chat_id,
         message_thread_id=state.thread_id,
@@ -436,8 +442,16 @@ async def _show_question(context: ContextTypes.DEFAULT_TYPE, state: GameState) -
         type=Poll.QUIZ,
         correct_option_id=correct_idx,
         is_anonymous=False,
-        open_period=state.time_per_question,
+        open_period=open_period,
         explanation=explanation,
+    )
+    elapsed = time.monotonic() - t0
+
+    sleep_time = max(1.0, open_period - elapsed)
+    state.current_timer_sleep = sleep_time
+    print(
+        f"[poll] open_period={open_period}s elapsed={elapsed:.2f}s sleep={sleep_time:.2f}s",
+        flush=True,
     )
 
     state.message_id = msg.message_id
@@ -455,7 +469,7 @@ async def _show_question(context: ContextTypes.DEFAULT_TYPE, state: GameState) -
 
 async def _question_timer(context: ContextTypes.DEFAULT_TYPE, state: GameState) -> None:
     try:
-        await asyncio.sleep(state.time_per_question)
+        await asyncio.sleep(state.current_timer_sleep)
     except asyncio.CancelledError:
         return
     if state.finished or state.revealing:
