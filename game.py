@@ -156,6 +156,17 @@ async def _load_quiz(quiz_id: int) -> dict | None:
         }
 
 
+async def _get_latest_quiz() -> dict | None:
+    async with session_scope() as s:
+        quiz = await s.scalar(
+            select(Quiz).order_by(Quiz.created_at.desc(), Quiz.id.desc()).limit(1)
+        )
+        if not quiz:
+            return None
+        quiz_id = quiz.id
+    return await _load_quiz(quiz_id)
+
+
 async def _persist_game(state: GameState, players: list[PlayerState]) -> None:
     try:
         async with session_scope() as s:
@@ -182,17 +193,6 @@ async def _persist_game(state: GameState, players: list[PlayerState]) -> None:
 
 
 # ---------- Клавиатуры ----------
-
-def _quizzes_kb(quizzes) -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(
-            f"{q.title} ({cnt} вопр.)"[:64],
-            callback_data=f"quiz_start:{q.id}",
-        )]
-        for q, cnt in quizzes
-    ]
-    return InlineKeyboardMarkup(rows)
-
 
 def _top_quizzes_kb(quizzes) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
@@ -250,6 +250,7 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not is_admin(user.id):
             await update.message.reply_text("В личке запускать квиз может только админ бота.")
             return
+        thread_id = None
     else:
         if not await _is_chat_admin_or_bot_admin(update):
             await update.message.reply_text("Запускать квиз может только администратор чата.")
@@ -268,12 +269,14 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "Квизы разрешено запускать только в специально отведённой ветке."
             )
             return
+        thread_id = current_thread
 
-    quizzes = await _list_quizzes()
-    if not quizzes:
+    quiz = await _get_latest_quiz()
+    if not quiz or not quiz["questions"]:
         await update.message.reply_text("Квизов пока нет. Админ должен загрузить Excel.")
         return
-    await update.message.reply_text("Выбери квиз:", reply_markup=_quizzes_kb(quizzes))
+
+    await _start_quiz(update, context, quiz["id"], thread_id, old_message=None)
 
 
 async def _start_quiz(
@@ -360,7 +363,6 @@ async def on_quiz_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await _start_quiz(update, context, quiz_id, thread_id, old_message=q.message)
 
 
-# Оставлено на случай старых сообщений с кнопкой «Начать»
 async def on_quiz_go(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     chat = update.effective_chat
