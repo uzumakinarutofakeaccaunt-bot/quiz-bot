@@ -338,6 +338,10 @@ async def _start_quiz(
         text=f"🚀 Квиз «{quiz['title']}» начинается прямо сейчас!",
     )
 
+        print(
+        f"[game] start quiz_id={quiz['id']} time_per_question={quiz['time_per_question']}s",
+        flush=True,
+    )
     await asyncio.sleep(1.2)
     await _show_question(context, state)
 
