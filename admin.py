@@ -5,12 +5,32 @@ from telegram.ext import (
     MessageHandler, filters,
 )
 
-from db import DEFAULT_TIME_PER_QUESTION, Question, Quiz, is_admin, session_scope
+from db import (
+    DEFAULT_TIME_PER_QUESTION, Question, Quiz, Setting,
+    is_admin, session_scope,
+)
 from excel_parser import parse_questions
 
 
 async def _reply(update: Update, text: str) -> None:
     await update.effective_message.reply_text(text)
+
+
+async def get_default_time() -> int:
+    async with session_scope() as s:
+        row = await s.scalar(select(Setting).where(Setting.key == "default_time"))
+        if row and row.value.isdigit():
+            return int(row.value)
+    return DEFAULT_TIME_PER_QUESTION
+
+
+async def set_default_time(sec: int) -> None:
+    async with session_scope() as s:
+        row = await s.scalar(select(Setting).where(Setting.key == "default_time"))
+        if row is None:
+            s.add(Setting(key="default_time", value=str(sec)))
+        else:
+            row.value = str(sec)
 
 
 async def cmd_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -105,16 +125,16 @@ async def _save_and_finish(
 ) -> None:
     questions = context.user_data.get("pending_questions") or []
     tg_id = update.effective_user.id
+    default_time = await get_default_time()
 
     try:
         async with session_scope() as s:
-            # Удаляем все старые квизы и их вопросы
             await s.execute(delete(Question))
             await s.execute(delete(Quiz))
 
             quiz = Quiz(
                 title=title,
-                time_per_question=DEFAULT_TIME_PER_QUESTION,
+                time_per_question=default_time,
                 created_by_tg_id=tg_id,
             )
             s.add(quiz)
@@ -152,11 +172,13 @@ async def cmd_quizzes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         rows = (await s.execute(stmt)).all()
 
+    default_time = await get_default_time()
+
     if not rows:
-        await _reply(update, "Квизов пока нет.")
+        await _reply(update, f"Квизов пока нет. Время по умолчанию: {default_time}с.")
         return
 
-    lines = ["📚 Квизы:"]
+    lines = [f"📚 Квизы (время по умолчанию: {default_time}с):"]
     for quiz, cnt in rows:
         lines.append(
             f"• id={quiz.id} — «{quiz.title}» ({cnt} вопр., {quiz.time_per_question}с)"
@@ -190,26 +212,75 @@ async def cmd_delete_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def cmd_set_time(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update.effective_user.id):
         return
-    if len(context.args) < 2:
-        await _reply(update, "Использование: /set_time <quiz_id> <секунды>")
+
+    # Поддержка: /set_time 15  (для последнего квиза)
+    # и /set_time <id> 15 (для конкретного квиза)
+    if len(context.args) == 1:
+        try:
+            sec = int(context.args[0])
+            if not 5 <= sec <= 300:
+                raise ValueError
+        except ValueError:
+            await _reply(update, "Использование: /set_time <секунды> или /set_time <id> <секунды> (5–300)")
+            return
+
+        async with session_scope() as s:
+            quiz = await s.scalar(
+                select(Quiz).order_by(Quiz.created_at.desc(), Quiz.id.desc()).limit(1)
+            )
+            if not quiz:
+                await _reply(update, "Квиз не найден.")
+                return
+            quiz.time_per_question = sec
+            qid = quiz.id
+
+        await _reply(update, f"⏱ Для квиза id={qid} установлено {sec}с на вопрос.")
+        return
+
+    if len(context.args) >= 2:
+        try:
+            quiz_id = int(context.args[0])
+            sec = int(context.args[1])
+            if not 5 <= sec <= 300:
+                raise ValueError
+        except ValueError:
+            await _reply(update, "id — число, секунды 5–300.")
+            return
+
+        async with session_scope() as s:
+            quiz = await s.scalar(select(Quiz).where(Quiz.id == quiz_id))
+            if not quiz:
+                await _reply(update, "Квиз не найден.")
+                return
+            quiz.time_per_question = sec
+
+        await _reply(update, f"⏱ Для квиза id={quiz_id} установлено {sec}с на вопрос.")
+        return
+
+    await _reply(update, "Использование: /set_time <секунды> или /set_time <id> <секунды>")
+
+
+async def cmd_set_default_time(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update.effective_user.id):
+        return
+    if not context.args:
+        cur = await get_default_time()
+        await _reply(update, f"Сейчас время по умолчанию: {cur}с.\nИспользование: /set_default_time <секунды>")
         return
     try:
-        quiz_id = int(context.args[0])
-        sec = int(context.args[1])
+        sec = int(context.args[0])
         if not 5 <= sec <= 300:
             raise ValueError
     except ValueError:
-        await _reply(update, "id — число, секунды 5–300.")
+        await _reply(update, "Введите число секунд от 5 до 300.")
         return
 
-    async with session_scope() as s:
-        quiz = await s.scalar(select(Quiz).where(Quiz.id == quiz_id))
-        if not quiz:
-            await _reply(update, "Квиз не найден.")
-            return
-        quiz.time_per_question = sec
-
-    await _reply(update, f"⏱ Для квиза id={quiz_id} установлено {sec}с на вопрос.")
+    await set_default_time(sec)
+    await _reply(
+        update,
+        f"✅ Время по умолчанию для новых квизов: {sec}с.\n"
+        "Для текущего квиза можно изменить через /set_time."
+    )
 
 
 def register_admin_handlers(app: Application) -> None:
@@ -218,5 +289,6 @@ def register_admin_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("quizzes", cmd_quizzes))
     app.add_handler(CommandHandler("delete_quiz", cmd_delete_quiz))
     app.add_handler(CommandHandler("set_time", cmd_set_time))
+    app.add_handler(CommandHandler("set_default_time", cmd_set_default_time))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
