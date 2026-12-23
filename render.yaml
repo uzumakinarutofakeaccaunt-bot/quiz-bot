@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: quiz-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: DEFAULT_TIME_PER_QUESTION
+        value: "20"
