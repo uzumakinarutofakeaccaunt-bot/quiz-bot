@@ -1,0 +1,5 @@
+python-telegram-bot==21.6
+SQLAlchemy==2.0.35
+asyncpg==0.29.0
+aiohttp==3.10.10
+python-dotenv==1.0.1
