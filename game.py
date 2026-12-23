@@ -276,7 +276,6 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("Квизов пока нет. Админ должен загрузить Excel.")
         return
 
-    # Удаляем сообщение с командой /quiz
     try:
         await update.message.delete()
     except BadRequest:
@@ -524,19 +523,12 @@ async def _reveal(context: ContextTypes.DEFAULT_TYPE, state: GameState) -> None:
 
     q = state.questions[state.current_idx]
     correct = q["correct"]
-    options = [q["option1"], q["option2"], q["option3"], q["option4"]]
 
     for tg_id, (chosen, ms) in state.current_answers.items():
         if chosen == correct:
             p = state.players[tg_id]
             p.score += 1
             p.total_time_ms += ms
-
-    await context.bot.send_message(
-        chat_id=state.chat_id,
-        message_thread_id=state.thread_id,
-        text=f"✅ Правильный ответ: {options[correct - 1]}",
-    )
 
     await asyncio.sleep(3)
     if state.finished:
