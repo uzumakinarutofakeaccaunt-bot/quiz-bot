@@ -194,16 +194,6 @@ def _quizzes_kb(quizzes) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def _confirm_kb(quiz_id: int, q_count: int, sec: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            f"▶️ Начать ({q_count} вопр., {sec}с)",
-            callback_data=f"quiz_go:{quiz_id}",
-        )],
-        [InlineKeyboardButton("❌ Отмена", callback_data="quiz_cancel")],
-    ])
-
-
 def _top_quizzes_kb(quizzes) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(q.title[:64], callback_data=f"top:{q.id}")]
@@ -286,6 +276,64 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("Выбери квиз:", reply_markup=_quizzes_kb(quizzes))
 
 
+async def _start_quiz(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    quiz_id: int,
+    thread_id: int | None,
+    old_message=None,
+) -> None:
+    chat = update.effective_chat
+    chat_id = chat.id
+    user = update.effective_user
+
+    existing = context.chat_data.get("game")
+    if existing and not existing.finished:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            message_thread_id=thread_id,
+            text="В этом чате уже идёт квиз. /stop — остановить.",
+        )
+        return
+
+    quiz = await _load_quiz(quiz_id)
+    if not quiz or not quiz["questions"]:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            message_thread_id=thread_id,
+            text="Квиз недоступен.",
+        )
+        return
+
+    await ensure_user(user)
+
+    state = GameState(
+        chat_id=chat_id,
+        quiz_id=quiz["id"],
+        quiz_title=quiz["title"],
+        questions=quiz["questions"],
+        time_per_question=quiz["time_per_question"],
+        started_by=user.id,
+        thread_id=thread_id,
+    )
+    context.chat_data["game"] = state
+
+    if old_message is not None:
+        try:
+            await old_message.delete()
+        except BadRequest:
+            pass
+
+    await context.bot.send_message(
+        chat_id=chat_id,
+        message_thread_id=thread_id,
+        text=f"🚀 Квиз «{quiz['title']}» начинается прямо сейчас!",
+    )
+
+    await asyncio.sleep(1.2)
+    await _show_question(context, state)
+
+
 async def on_quiz_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     chat = update.effective_chat
@@ -295,6 +343,7 @@ async def on_quiz_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if not is_admin(user.id):
             await q.answer("Только админ бота", show_alert=True)
             return
+        thread_id = None
     else:
         if not await _is_chat_admin_or_bot_admin(update):
             await q.answer("Только администратор чата может запускать квиз", show_alert=True)
@@ -304,41 +353,18 @@ async def on_quiz_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if not found or current_thread != allowed_thread:
             await q.answer("Эта ветка не активна для квизов", show_alert=True)
             return
+        thread_id = current_thread
 
     await q.answer()
     quiz_id = int(q.data.split(":")[1])
-    quiz = await _load_quiz(quiz_id)
-    if not quiz:
-        await q.message.edit_text("Квиз не найден.")
-        return
-    if not quiz["questions"]:
-        await q.message.edit_text("В квизе нет вопросов.")
-        return
-    await q.message.edit_text(
-        f"Квиз «{quiz['title']}»\n"
-        f"Вопросов: {len(quiz['questions'])}\n"
-        f"Время на вопрос: {quiz['time_per_question']}с\n\nНачать?",
-        reply_markup=_confirm_kb(
-            quiz["id"], len(quiz["questions"]), quiz["time_per_question"]
-        ),
-    )
+    await _start_quiz(update, context, quiz_id, thread_id, old_message=q.message)
 
 
-async def on_quiz_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    chat = update.effective_chat
-    if chat.type != "private" and not await _is_chat_admin_or_bot_admin(update):
-        await q.answer("Только администратор чата", show_alert=True)
-        return
-    await q.answer()
-    await q.message.edit_text("Отменено.")
-
-
+# Оставлено на случай старых сообщений с кнопкой «Начать»
 async def on_quiz_go(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     chat = update.effective_chat
     user = update.effective_user
-    chat_id = chat.id
 
     if chat.type == "private":
         if not is_admin(user.id):
@@ -350,51 +376,24 @@ async def on_quiz_go(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             await q.answer("Запускать квиз может только администратор чата", show_alert=True)
             return
         current_thread = update.effective_message.message_thread_id
-        found, allowed_thread = await get_chat_topic(chat_id)
-        if not found:
-            await q.answer("Ветка для квизов не настроена. Используйте /set_topic", show_alert=True)
-            return
-        if current_thread != allowed_thread:
+        found, allowed_thread = await get_chat_topic(chat.id)
+        if not found or current_thread != allowed_thread:
             await q.answer("Квизы разрешены только в отведённой ветке", show_alert=True)
             return
         thread_id = current_thread
 
     await q.answer()
-
-    existing = context.chat_data.get("game")
-    if existing and not existing.finished:
-        await q.message.reply_text("В этом чате уже идёт квиз. /stop — остановить.")
-        return
-
     quiz_id = int(q.data.split(":")[1])
-    quiz = await _load_quiz(quiz_id)
-    if not quiz or not quiz["questions"]:
-        await q.message.edit_text("Квиз недоступен.")
-        return
+    await _start_quiz(update, context, quiz_id, thread_id, old_message=q.message)
 
-    await ensure_user(update.effective_user)
 
-    state = GameState(
-        chat_id=chat_id,
-        quiz_id=quiz["id"],
-        quiz_title=quiz["title"],
-        questions=quiz["questions"],
-        time_per_question=quiz["time_per_question"],
-        started_by=update.effective_user.id,
-        thread_id=thread_id,
-    )
-    context.chat_data["game"] = state
-
+async def on_quiz_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    await q.answer()
     try:
-        await q.message.edit_text(
-            f"🎯 Квиз «{quiz['title']}» начался!\n"
-            f"Вопросов: {len(quiz['questions'])} · {quiz['time_per_question']}с на вопрос"
-        )
+        await q.message.delete()
     except BadRequest:
-        pass
-
-    await asyncio.sleep(1.5)
-    await _show_question(context, state)
+        await q.message.edit_text("Отменено.")
 
 
 # ---------- Показ вопроса (нативный Telegram Quiz Poll) ----------
@@ -489,7 +488,6 @@ async def on_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     await ensure_user(answer.user)
 
-    # В личке (соло) не ждём полный таймер — закрываем вопрос через ~0.8с
     if state.chat_id > 0:
         if state.timer_task and not state.timer_task.done():
             state.timer_task.cancel()
