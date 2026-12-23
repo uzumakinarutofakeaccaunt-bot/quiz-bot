@@ -529,7 +529,7 @@ async def _reveal(context: ContextTypes.DEFAULT_TYPE, state: GameState) -> None:
     await context.bot.send_message(
         chat_id=state.chat_id,
         message_thread_id=state.thread_id,
-        text=f"✅ Правильный ответ: {correct}. {options[correct - 1]}",
+        text=f"✅ Правильный ответ: {options[correct - 1]}",
     )
 
     await asyncio.sleep(3)
