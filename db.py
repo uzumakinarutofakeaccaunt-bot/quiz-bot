@@ -143,7 +143,11 @@ class ChatTopic(Base):
     thread_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     set_by_tg_id: Mapped[int] = mapped_column(BigInteger)
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
-    
+
+class Setting(Base):
+    __tablename__ = "settings"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(String(256))
 async def init_db() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
