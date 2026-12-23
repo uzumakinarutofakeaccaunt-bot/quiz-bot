@@ -6,12 +6,17 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 
 from admin import register_admin_handlers
 from db import BOT_TOKEN, PORT, init_db, is_admin
+from game import register_game_handlers
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if is_admin(update.effective_user.id):
         await update.message.reply_text(
             "👋 Бот запущен!\n\n"
+            "Игровые команды:\n"
+            "/quiz — выбрать квиз и начать игру\n"
+            "/top — таблица лидеров\n"
+            "/stop — остановить текущую игру\n\n"
             "Админ-команды:\n"
             "/upload — загрузить Excel с вопросами\n"
             "/quizzes — список квизов\n"
@@ -20,13 +25,19 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "/cancel — отменить загрузку"
         )
     else:
-        await update.message.reply_text("👋 Привет! Скоро здесь можно будет играть в викторины.")
+        await update.message.reply_text(
+            "👋 Привет! Команды:\n"
+            "/quiz — выбрать квиз и начать игру\n"
+            "/top — таблица лидеров\n"
+            "/stop — остановить текущую игру"
+        )
 
 
 def build_tg_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     register_admin_handlers(app)
+    register_game_handlers(app)
     return app
 
 
