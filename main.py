@@ -1,68 +1,32 @@
 import asyncio
-import os
-import ssl
-from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 from aiohttp import web
-from dotenv import load_dotenv
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
-load_dotenv()
-
-
-def normalize_db_url(url: str) -> str:
-    if url.startswith("postgres://"):
-        url = "postgresql+asyncpg://" + url[len("postgres://"):]
-    elif url.startswith("postgresql://"):
-        url = "postgresql+asyncpg://" + url[len("postgresql://"):]
-    elif not url.startswith("postgresql+asyncpg://"):
-        raise ValueError("DATABASE_URL must start with postgres:// or postgresql://")
-
-    parts = urlsplit(url)
-    q = [(k, v) for k, v in parse_qsl(parts.query)
-         if k not in ("sslmode", "channel_binding")]
-    return urlunsplit((parts.scheme, parts.netloc, parts.path,
-                       urlencode(q), parts.fragment))
-
-
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-DATABASE_URL = normalize_db_url(os.environ["DATABASE_URL"])
-PORT = int(os.getenv("PORT", "10000"))
-
-ssl_ctx = ssl.create_default_context()
-
-engine = create_async_engine(
-    DATABASE_URL,
-    echo=False,
-    pool_pre_ping=True,
-    pool_size=5,
-    max_overflow=5,
-    connect_args={
-        "ssl": ssl_ctx,
-        "statement_cache_size": 0,
-        "server_settings": {"application_name": "quiz-bot"},
-    },
-)
-
-
-async def ping_db() -> None:
-    async with engine.connect() as conn:
-        await conn.execute(text("SELECT 1"))
+from admin import register_admin_handlers
+from db import BOT_TOKEN, PORT, init_db, is_admin
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        "👋 Привет! Каркас квиз-бота работает.\n"
-        "Этап 0 пройден ✅"
-    )
+    if is_admin(update.effective_user.id):
+        await update.message.reply_text(
+            "👋 Бот запущен!\n\n"
+            "Админ-команды:\n"
+            "/upload — загрузить Excel с вопросами\n"
+            "/quizzes — список квизов\n"
+            "/set_time <id> <сек> — время на вопрос\n"
+            "/delete_quiz <id> — удалить квиз\n"
+            "/cancel — отменить загрузку"
+        )
+    else:
+        await update.message.reply_text("👋 Привет! Скоро здесь можно будет играть в викторины.")
 
 
 def build_tg_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
+    register_admin_handlers(app)
     return app
 
 
@@ -83,9 +47,9 @@ async def start_health_server() -> web.AppRunner:
 
 
 async def main() -> None:
-    print("[boot] checking DB...", flush=True)
-    await ping_db()
-    print("[boot] DB OK (Neon)", flush=True)
+    print("[boot] initializing DB...", flush=True)
+    await init_db()
+    print("[boot] DB initialized (Neon)", flush=True)
 
     tg_app = build_tg_app()
     runner = await start_health_server()
