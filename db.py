@@ -40,9 +40,18 @@ DEFAULT_TIME_PER_QUESTION = int(os.getenv("DEFAULT_TIME_PER_QUESTION", "60"))
 raw_admins = os.getenv("ADMIN_IDS", "")
 ADMIN_IDS: set[int] = {int(x.strip()) for x in raw_admins.split(",") if x.strip().isdigit()}
 
+raw_editors = os.getenv("EDITOR_IDS", "")
+EDITOR_IDS: set[int] = {int(x.strip()) for x in raw_editors.split(",") if x.strip().isdigit()}
+if not EDITOR_IDS:
+    EDITOR_IDS = set(ADMIN_IDS)
+
 
 def is_admin(tg_id: int) -> bool:
     return tg_id in ADMIN_IDS
+
+
+def is_editor(tg_id: int) -> bool:
+    return tg_id in EDITOR_IDS or is_admin(tg_id)
 
 
 ssl_ctx = ssl.create_default_context()
@@ -161,7 +170,7 @@ class Game(Base):
     started_by_tg_id: Mapped[int] = mapped_column(BigInteger)
     started_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    status: Mapped[str] = mapped_column(String(32), default="active")  # active/finished/cancelled
+    status: Mapped[str] = mapped_column(String(32), default="active")
 
 
 class GameParticipant(Base):
@@ -178,20 +187,6 @@ class GameParticipant(Base):
     total_time_ms: Mapped[int] = mapped_column(Integer, default=0)
 
 
-class UserState(Base):
-    __tablename__ = "user_states"
-    tg_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
-    selected_quiz_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    selected_question_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    selected_option_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    awaiting: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    list_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    list_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
-    list_page: Mapped[int] = mapped_column(Integer, default=0)
-    target_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    target_thread_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
-    
 class GameAnswer(Base):
     __tablename__ = "game_answers"
     __table_args__ = (UniqueConstraint("game_id", "question_id", "tg_id", name="uq_ga_game_q_tg"),)
@@ -205,6 +200,21 @@ class GameAnswer(Base):
     is_correct: Mapped[bool] = mapped_column(Boolean, default=False)
     time_ms: Mapped[int] = mapped_column(Integer, default=0)
     answered_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class UserState(Base):
+    __tablename__ = "user_states"
+    tg_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    selected_quiz_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    selected_question_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    selected_option_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    awaiting: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    list_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    list_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
+    list_page: Mapped[int] = mapped_column(Integer, default=0)
+    target_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    target_thread_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
 async def init_db() -> None:
