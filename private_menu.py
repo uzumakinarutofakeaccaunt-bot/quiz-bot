@@ -9,7 +9,8 @@ from telegram.ext import (
 )
 
 from db import (
-    Question, QuestionOption, Quiz, UserState, session_scope,
+    ChatRegistry, ChatTopic, Question, QuestionOption, Quiz, UserState,
+    session_scope,
 )
 from utils import ensure_user
 
@@ -44,6 +45,12 @@ BTN_NEXT_PAGE = "След. страница ➡️"
 BTN_FINISH_OPTIONS = "✅ Завершить добавление ответов"
 BTN_ADD_MORE_OPTIONS = "➕ Добавить ещё ответ"
 
+BTN_IMPORT_QUESTIONS = "📥 Загрузить вопросы из файла"
+BTN_IMPORT_OPTIONS = "📥 Загрузить ответы из файла"
+
+BTN_LAUNCH_GO = "▶️ Начать"
+BTN_LAUNCH_CANCEL = "❌ Отмена"
+
 MENU_BUTTONS = {
     BTN_QUIZ_LIST, BTN_QUIZ_ADD,
     BTN_Q_QUESTIONS, BTN_Q_ADD_QUESTION, BTN_Q_START, BTN_Q_RENAME, BTN_Q_DELETE,
@@ -52,6 +59,8 @@ MENU_BUTTONS = {
     BTN_OPT_EDIT_TEXT, BTN_OPT_SET_CORRECT, BTN_OPT_SET_WRONG, BTN_OPT_DELETE,
     BTN_BACK, BTN_MAIN, BTN_PREV_PAGE, BTN_NEXT_PAGE,
     BTN_FINISH_OPTIONS, BTN_ADD_MORE_OPTIONS,
+    BTN_IMPORT_QUESTIONS, BTN_IMPORT_OPTIONS,
+    BTN_LAUNCH_GO, BTN_LAUNCH_CANCEL,
 }
 
 
@@ -67,7 +76,8 @@ def _quiz_kb() -> ReplyKeyboardMarkup:
         [
             [KeyboardButton(BTN_Q_QUESTIONS), KeyboardButton(BTN_Q_ADD_QUESTION)],
             [KeyboardButton(BTN_Q_START), KeyboardButton(BTN_Q_RENAME)],
-            [KeyboardButton(BTN_Q_DELETE), KeyboardButton(BTN_BACK)],
+            [KeyboardButton(BTN_IMPORT_QUESTIONS), KeyboardButton(BTN_Q_DELETE)],
+            [KeyboardButton(BTN_QUIZ_LIST), KeyboardButton(BTN_BACK)],
             [KeyboardButton(BTN_MAIN)],
         ],
         resize_keyboard=True,
@@ -78,11 +88,12 @@ def _question_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
             [KeyboardButton(BTN_QN_OPTIONS), KeyboardButton(BTN_QN_ADD_OPTION)],
+            [KeyboardButton(BTN_IMPORT_OPTIONS)],
             [KeyboardButton(BTN_QN_EDIT_TEXT)],
             [KeyboardButton(BTN_QN_EDIT_IMAGE)],
             [KeyboardButton(BTN_QN_EDIT_DURATION)],
             [KeyboardButton(BTN_QN_DELETE), KeyboardButton(BTN_BACK)],
-            [KeyboardButton(BTN_MAIN)],
+            [KeyboardButton(BTN_Q_QUESTIONS), KeyboardButton(BTN_MAIN)],
         ],
         resize_keyboard=True,
     )
@@ -94,7 +105,7 @@ def _option_kb() -> ReplyKeyboardMarkup:
             [KeyboardButton(BTN_OPT_EDIT_TEXT)],
             [KeyboardButton(BTN_OPT_SET_CORRECT), KeyboardButton(BTN_OPT_SET_WRONG)],
             [KeyboardButton(BTN_OPT_DELETE), KeyboardButton(BTN_BACK)],
-            [KeyboardButton(BTN_MAIN)],
+            [KeyboardButton(BTN_QN_OPTIONS), KeyboardButton(BTN_MAIN)],
         ],
         resize_keyboard=True,
     )
@@ -106,6 +117,16 @@ def _wizard_options_kb(has_min_two: bool) -> ReplyKeyboardMarkup:
         row.append(KeyboardButton(BTN_FINISH_OPTIONS))
     return ReplyKeyboardMarkup(
         [row, [KeyboardButton(BTN_BACK), KeyboardButton(BTN_MAIN)]],
+        resize_keyboard=True,
+    )
+
+
+def _launch_confirm_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton(BTN_LAUNCH_GO), KeyboardButton(BTN_LAUNCH_CANCEL)],
+            [KeyboardButton(BTN_MAIN)],
+        ],
         resize_keyboard=True,
     )
 
@@ -125,6 +146,8 @@ async def _load_state(tg_id: int) -> dict:
                 "list_type": None,
                 "list_ids": [],
                 "list_page": 0,
+                "target_chat_id": None,
+                "target_thread_id": None,
             }
         ids = []
         if row.list_ids:
@@ -137,6 +160,8 @@ async def _load_state(tg_id: int) -> dict:
             "list_type": row.list_type,
             "list_ids": ids,
             "list_page": row.list_page or 0,
+            "target_chat_id": row.target_chat_id,
+            "target_thread_id": row.target_thread_id,
         }
 
 
@@ -164,6 +189,8 @@ async def _clear_quiz_state(tg_id: int) -> None:
         list_type=None,
         list_ids=[],
         list_page=0,
+        target_chat_id=None,
+        target_thread_id=None,
     )
 
 
@@ -268,6 +295,16 @@ async def _list_options(question_id: int) -> list[QuestionOption]:
                 )
             ).scalars().all()
         )
+
+
+async def _count_valid_questions(quiz_id: int) -> int:
+    questions = await _list_questions(quiz_id)
+    valid = 0
+    for q in questions:
+        opts = await _list_options(q.id)
+        if 2 <= len(opts) <= 10 and sum(1 for o in opts if o.is_correct) == 1:
+            valid += 1
+    return valid
 
 
 async def _show_main(update: Update, tg_id: int) -> None:
@@ -461,6 +498,129 @@ async def _show_options_list(update: Update, tg_id: int, page: int = 0) -> None:
     )
 
 
+async def _show_launch_groups(update: Update, tg_id: int) -> None:
+    async with session_scope() as s:
+        groups = (
+            await s.execute(
+                select(ChatRegistry)
+                .where(
+                    ChatRegistry.is_active == True,
+                    ChatRegistry.chat_type.in_(["group", "supergroup"]),
+                )
+                .order_by(ChatRegistry.chat_id)
+            )
+        ).scalars().all()
+
+    if not groups:
+        await update.effective_message.reply_text(
+            "Добавьте бота в группу.",
+            reply_markup=_quiz_kb(),
+        )
+        return
+
+    if len(groups) == 1:
+        await _proceed_after_group_selected(update, tg_id, groups[0].chat_id)
+        return
+
+    total = len(groups)
+    rows = []
+    for i, g in enumerate(groups[:PAGE_SIZE], start=1):
+        title = g.title or f"Группа {g.chat_id}"
+        rows.append([KeyboardButton(f"{i}. {title}"[:64])])
+    rows.append([KeyboardButton(BTN_BACK), KeyboardButton(BTN_MAIN)])
+
+    await _save_state(
+        tg_id,
+        awaiting="launch_pick_group",
+        list_type="launch_groups",
+        list_ids=[g.chat_id for g in groups[:PAGE_SIZE]],
+        list_page=0,
+        target_chat_id=None,
+        target_thread_id=None,
+    )
+    await update.effective_message.reply_text(
+        "Тапни, чтобы выбрать группу для запуска викторины:",
+        reply_markup=ReplyKeyboardMarkup(rows, resize_keyboard=True),
+    )
+
+
+async def _proceed_after_group_selected(update: Update, tg_id: int, chat_id: int) -> None:
+    async with session_scope() as s:
+        chat = await s.scalar(select(ChatRegistry).where(ChatRegistry.chat_id == chat_id))
+        topics = (
+            await s.execute(
+                select(ChatTopic)
+                .where(ChatTopic.chat_id == chat_id)
+                .order_by(ChatTopic.thread_id)
+            )
+        ).scalars().all()
+
+    chat_title = chat.title if chat else str(chat_id)
+
+    if topics:
+        rows = []
+        ids = [0]
+        rows.append([KeyboardButton("1. Основной чат (без темы)")])
+        for i, t in enumerate(topics[:PAGE_SIZE - 1], start=2):
+            tname = t.name or f"Тема {t.thread_id}"
+            rows.append([KeyboardButton(f"{i}. {tname}"[:64])])
+            ids.append(t.thread_id)
+        rows.append([KeyboardButton(BTN_LAUNCH_CANCEL)])
+
+        await _save_state(
+            tg_id,
+            awaiting="launch_pick_topic",
+            list_type="launch_topics",
+            list_ids=ids,
+            list_page=0,
+            target_chat_id=chat_id,
+            target_thread_id=None,
+        )
+        await update.effective_message.reply_text(
+            f"Группа: «{chat_title}».\nВыбери тему для запуска:",
+            reply_markup=ReplyKeyboardMarkup(rows, resize_keyboard=True),
+        )
+        return
+
+    await _show_launch_confirm(update, tg_id, chat_id, None, chat_title)
+
+
+async def _show_launch_confirm(update: Update, tg_id: int, chat_id: int,
+                               thread_id: int | None, chat_title: str | None = None) -> None:
+    state = await _load_state(tg_id)
+    quiz = await _get_quiz(state["selected_quiz_id"])
+    if not quiz:
+        await _show_main(update, tg_id)
+        return
+
+    valid_cnt = await _count_valid_questions(quiz.id)
+    if valid_cnt == 0:
+        await update.effective_message.reply_text(
+            "В викторине нет готовых вопросов (нужно 2–10 вариантов и один правильный).",
+            reply_markup=_quiz_kb(),
+        )
+        return
+
+    if chat_title is None:
+        async with session_scope() as s:
+            c = await s.scalar(select(ChatRegistry).where(ChatRegistry.chat_id == chat_id))
+            chat_title = c.title if c else str(chat_id)
+
+    await _save_state(
+        tg_id,
+        awaiting="launch_confirm",
+        target_chat_id=chat_id,
+        target_thread_id=thread_id,
+        list_type=None,
+        list_ids=[],
+    )
+    await update.effective_message.reply_text(
+        f"Группа: «{chat_title}»\n"
+        f"Начать «{quiz.title}»?\nВопросов: {valid_cnt}",
+        reply_markup=_launch_confirm_kb(),
+    )
+
+
 async def cmd_start_private(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await ensure_user(update.effective_user)
     await _clear_quiz_state(update.effective_user.id)
@@ -470,536 +630,53 @@ async def cmd_start_private(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     )
 
 
-async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def on_private_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat.type != "private":
         return
 
     await ensure_user(update.effective_user)
     tg_id = update.effective_user.id
-    text = (update.message.text or "").strip()
+    doc = update.message.document
+    if not doc:
+        return
 
     state = await _load_state(tg_id)
     awaiting = state["awaiting"]
 
-    if text == BTN_MAIN:
-        await _show_main(update, tg_id)
-        return
-
-    if text == BTN_BACK:
-        await _save_state(tg_id, awaiting=None)
-        if state["selected_option_id"]:
-            await _save_state(tg_id, selected_option_id=None)
-            await _show_question_menu(update, tg_id)
-            return
-        if state["selected_question_id"]:
-            await _save_state(tg_id, selected_question_id=None, selected_option_id=None)
-            await _show_quiz_menu(update, tg_id)
-            return
-        if state["selected_quiz_id"]:
-            await _show_quiz_menu(update, tg_id)
-            return
-        await _show_main(update, tg_id)
-        return
-
-    if awaiting is not None and text in MENU_BUTTONS:
-        await _save_state(tg_id, awaiting=None)
-        awaiting = None
-        state["awaiting"] = None
-
-    if text in (BTN_ADD_MORE_OPTIONS, BTN_FINISH_OPTIONS):
-        qid = state["selected_question_id"]
-        if not qid:
-            recovered = await _recover_unfinished_question(tg_id)
-            if recovered:
-                qid = recovered
-                await _save_state(tg_id, selected_question_id=qid)
-                state["selected_question_id"] = qid
-
-        if not qid:
-            await _show_main(update, tg_id)
-            return
-
-        opts = await _list_options(qid)
-
-        if text == BTN_ADD_MORE_OPTIONS:
-            if len(opts) >= 10:
-                await update.message.reply_text(
-                    "Достигнут максимум 10 вариантов.",
-                    reply_markup=_wizard_options_kb(True),
-                )
-                return
-            await _save_state(tg_id, awaiting="wizard_add_option")
-            await update.message.reply_text(
-                "Введи текст следующего варианта:",
-                reply_markup=_wizard_options_kb(len(opts) >= 2),
-            )
-            return
-
-        await _save_state(tg_id, awaiting=None)
-        if len(opts) < 2:
-            await _save_state(tg_id, awaiting="wizard_add_option")
-            await update.message.reply_text(
-                "Нужно минимум 2 варианта ответа. Добавь ещё вариант:",
-                reply_markup=_wizard_options_kb(False),
-            )
-            return
-
+    if awaiting not in ("import_questions_file", "import_options_file"):
         await update.message.reply_text(
-            "✅ Варианты сохранены. Теперь выбери правильный ответ из списка:"
-        )
-        await _show_options_list(update, tg_id, 0)
-        return
-
-    if awaiting == "wizard_add_option":
-        if len(text) == 0 or len(text) > 95:
-            await update.message.reply_text(
-                "Текст ответа должен быть от 1 до 95 символов. Попробуй снова:",
-                reply_markup=_wizard_options_kb(False),
-            )
-            return
-
-        qid = state["selected_question_id"]
-        if not qid:
-            recovered = await _recover_unfinished_question(tg_id)
-            if recovered:
-                qid = recovered
-                await _save_state(tg_id, selected_question_id=qid)
-            else:
-                await _show_main(update, tg_id)
-                return
-
-        cnt = len(await _list_options(qid))
-        if cnt >= 10:
-            await update.message.reply_text(
-                "Достигнут максимум 10 вариантов. Нажми «Завершить добавление ответов».",
-                reply_markup=_wizard_options_kb(True),
-            )
-            return
-
-        async with session_scope() as s:
-            max_pos = await s.scalar(
-                select(func.coalesce(func.max(QuestionOption.position), -1))
-                .where(QuestionOption.question_id == qid)
-            )
-            s.add(QuestionOption(
-                question_id=qid,
-                position=(max_pos or 0) + 1,
-                text=text,
-                is_correct=False,
-            ))
-        cnt += 1
-        await update.message.reply_text(
-            f"Вариант {cnt} добавлен. Введи следующий вариант или нажми «Завершить добавление ответов»:",
-            reply_markup=_wizard_options_kb(cnt >= 2),
+            "Сейчас загрузка файла не ожидается. Выбери пункт «Загрузить ... из файла» в меню."
         )
         return
 
-    if awaiting == "add_quiz_title":
-        title = await _unique_title(text)
-        async with session_scope() as s:
-            quiz = Quiz(title=title, created_by_tg_id=tg_id)
-            s.add(quiz)
-            await s.flush()
-            qid = quiz.id
-        await _save_state(
-            tg_id,
-            awaiting=None,
-            selected_quiz_id=qid,
-            selected_question_id=None,
-            selected_option_id=None,
-            list_type=None,
-            list_ids=[],
-            list_page=0,
-        )
-        await _show_quiz_menu(update, tg_id)
+    if doc.file_size and doc.file_size > 2 * 1024 * 1024:
+        await update.message.reply_text("Файл слишком большой (макс. 2 МБ).")
         return
 
-    if awaiting == "rename_quiz_title":
-        qid = state["selected_quiz_id"]
-        if not qid:
-            await _show_main(update, tg_id)
-            return
-        title = await _unique_title(text, exclude_id=qid)
-        async with session_scope() as s:
-            quiz = await s.scalar(select(Quiz).where(Quiz.id == qid))
-            if quiz:
-                quiz.title = title
-        await _save_state(tg_id, awaiting=None)
-        await _show_quiz_menu(update, tg_id, f"✅ Новое название: «{title}»")
+    fname = (doc.file_name or "").lower()
+    if not (fname.endswith(".txt") or fname.endswith(".csv")):
+        await update.message.reply_text("Поддерживаются только файлы .txt и .csv.")
         return
 
-    if awaiting == "add_q_text":
-        if not text:
-            await update.message.reply_text("Текст вопроса не может быть пустым. Введи текст:")
+    file = await doc.get_file()
+    data = await file.download_as_bytearray()
+    try:
+        text = bytes(data).decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            text = bytes(data).decode("cp1251")
+        except Exception:
+            await update.message.reply_text("Не удалось прочитать файл. Сохрани его в кодировке UTF-8.")
             return
-        if len(text) > 290:
-            await update.message.reply_text("Слишком длинный текст (макс. 290 символов). Введи короче:")
-            return
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        await update.message.reply_text("Файл пустой.")
+        return
+
+    if awaiting == "import_questions_file":
         quiz_id = state["selected_quiz_id"]
         if not quiz_id:
             await _show_main(update, tg_id)
             return
-        async with session_scope() as s:
-            max_pos = await s.scalar(
-                select(func.coalesce(func.max(Question.position), -1))
-                .where(Question.quiz_id == quiz_id)
-            )
-            q = Question(
-                quiz_id=quiz_id,
-                position=(max_pos or 0) + 1,
-                text=text,
-                duration_seconds=60,
-            )
-            s.add(q)
-            await s.flush()
-            new_qid = q.id
-        await _save_state(
-            tg_id,
-            awaiting="wizard_add_option",
-            selected_question_id=new_qid,
-            selected_option_id=None,
-            list_type=None,
-            list_ids=[],
-            list_page=0,
-        )
-        await update.message.reply_text(
-            "Вопрос создан. Теперь добавь варианты ответов (от 2 до 10).\n"
-            "Введи текст варианта 1:",
-            reply_markup=_wizard_options_kb(False),
-        )
-        return
-
-    if awaiting == "edit_q_text":
-        if not text or len(text) > 290:
-            await update.message.reply_text("Нужен текст от 1 до 290 символов. Попробуй снова:")
-            return
-        qid = state["selected_question_id"]
-        async with session_scope() as s:
-            q = await s.scalar(select(Question).where(Question.id == qid))
-            if q:
-                q.text = text
-        await _save_state(tg_id, awaiting=None)
-        await _show_question_menu(update, tg_id, "✅ Текст вопроса обновлён.")
-        return
-
-    if awaiting == "edit_q_image":
-        qid = state["selected_question_id"]
-        if not qid:
-            await _show_main(update, tg_id)
-            return
-        if text in ("", "-", "нет", "удалить"):
-            async with session_scope() as s:
-                q = await s.scalar(select(Question).where(Question.id == qid))
-                if q:
-                    q.image_url = None
-            await _save_state(tg_id, awaiting=None)
-            await _show_question_menu(update, tg_id, "✅ Картинка удалена.")
-            return
-        ok = await _check_image_url(text)
-        async with session_scope() as s:
-            q = await s.scalar(select(Question).where(Question.id == qid))
-            if q:
-                q.image_url = text[:1000]
-        await _save_state(tg_id, awaiting=None)
-        warn = "" if ok else "\n⚠️ Ссылка недоступна или не является картинкой — при показе вопрос выйдет без неё."
-        await _show_question_menu(update, tg_id, f"✅ Ссылка сохранена.{warn}")
-        return
-
-    if awaiting == "edit_q_duration":
-        try:
-            sec = int(text)
-            if not (5 <= sec <= 600):
-                raise ValueError
-        except ValueError:
-            await update.message.reply_text("Введи целое число секунд от 5 до 600:")
-            return
-        qid = state["selected_question_id"]
-        async with session_scope() as s:
-            q = await s.scalar(select(Question).where(Question.id == qid))
-            if q:
-                q.duration_seconds = sec
-        await _save_state(tg_id, awaiting=None)
-        await _show_question_menu(update, tg_id, f"✅ Длительность установлена: {sec}с.")
-        return
-
-    if awaiting == "add_option_text":
-        if not text or len(text) > 95:
-            await update.message.reply_text("Текст ответа 1–95 символов:")
-            return
-        qid = state["selected_question_id"]
-        opts = await _list_options(qid)
-        if len(opts) >= 10:
-            await _save_state(tg_id, awaiting=None)
-            await _show_question_menu(update, tg_id, "⚠️ Уже 10 вариантов (максимум).")
-            return
-        async with session_scope() as s:
-            max_pos = await s.scalar(
-                select(func.coalesce(func.max(QuestionOption.position), -1))
-                .where(QuestionOption.question_id == qid)
-            )
-            o = QuestionOption(
-                question_id=qid,
-                position=(max_pos or 0) + 1,
-                text=text,
-                is_correct=False,
-            )
-            s.add(o)
-            await s.flush()
-            oid = o.id
-        await _save_state(
-            tg_id,
-            awaiting=None,
-            selected_option_id=oid,
-        )
-        await _show_option_menu(update, tg_id, "✅ Ответ добавлен.")
-        return
-
-    if awaiting == "edit_opt_text":
-        if not text or len(text) > 95:
-            await update.message.reply_text("Текст ответа 1–95 символов:")
-            return
-        oid = state["selected_option_id"]
-        async with session_scope() as s:
-            o = await s.scalar(select(QuestionOption).where(QuestionOption.id == oid))
-            if o:
-                o.text = text
-        await _save_state(tg_id, awaiting=None)
-        await _show_option_menu(update, tg_id, "✅ Текст ответа обновлён.")
-        return
-
-    m = re.match(r"^(\d+)\.\s+(.*)$", text)
-    if m:
-        idx = int(m.group(1))
-        ltype = state["list_type"]
-        ids = state["list_ids"] or []
-        if 1 <= idx <= len(ids):
-            item_id = ids[idx - 1]
-            if ltype == "quizzes":
-                await _save_state(
-                    tg_id,
-                    selected_quiz_id=item_id,
-                    selected_question_id=None,
-                    selected_option_id=None,
-                    list_type=None,
-                    list_ids=[],
-                )
-                await update.message.reply_text(f"Выбрана викторина {idx}", reply_markup=_quiz_kb())
-                await _show_quiz_menu(update, tg_id)
-                return
-            if ltype == "questions":
-                await _save_state(
-                    tg_id,
-                    selected_question_id=item_id,
-                    selected_option_id=None,
-                    list_type=None,
-                    list_ids=[],
-                )
-                await update.message.reply_text(f"Выбран вопрос {idx}", reply_markup=_question_kb())
-                await _show_question_menu(update, tg_id)
-                return
-            if ltype == "options":
-                await _save_state(
-                    tg_id,
-                    selected_option_id=item_id,
-                    list_type=None,
-                    list_ids=[],
-                )
-                await update.message.reply_text(f"Выбран ответ {idx}", reply_markup=_option_kb())
-                await _show_option_menu(update, tg_id)
-                return
-
-    if text == BTN_QUIZ_LIST:
-        await _show_quiz_list(update, tg_id, 0)
-        return
-
-    if text == BTN_QUIZ_ADD:
-        await _save_state(tg_id, awaiting="add_quiz_title")
-        await update.message.reply_text("Введи название новой викторины:", reply_markup=_main_kb())
-        return
-
-    if text in (BTN_PREV_PAGE, BTN_NEXT_PAGE):
-        ltype = state["list_type"]
-        page = state["list_page"] or 0
-        page = max(0, page - 1) if text == BTN_PREV_PAGE else page + 1
-        if ltype == "quizzes":
-            await _show_quiz_list(update, tg_id, page)
-        elif ltype == "questions":
-            await _show_questions_list(update, tg_id, page)
-        elif ltype == "options":
-            await _show_options_list(update, tg_id, page)
-        return
-
-    if text == BTN_Q_QUESTIONS:
-        await _show_questions_list(update, tg_id, 0)
-        return
-
-    if text == BTN_Q_ADD_QUESTION:
-        if not state["selected_quiz_id"]:
-            await _show_main(update, tg_id)
-            return
-        await _save_state(tg_id, awaiting="add_q_text")
-        await update.message.reply_text("Введи текст вопроса (до 290 символов):")
-        return
-
-    if text == BTN_Q_RENAME:
-        if not state["selected_quiz_id"]:
-            await _show_main(update, tg_id)
-            return
-        await _save_state(tg_id, awaiting="rename_quiz_title")
-        await update.message.reply_text("Введи новое название викторины:")
-        return
-
-    if text == BTN_Q_DELETE:
-        qid = state["selected_quiz_id"]
-        if qid:
-            async with session_scope() as s:
-                await s.execute(delete(Question).where(Question.quiz_id == qid))
-                await s.execute(delete(Quiz).where(Quiz.id == qid))
-            await _show_main(update, tg_id)
-        else:
-            await _show_main(update, tg_id)
-        return
-
-    if text == BTN_Q_START:
-        await update.message.reply_text(
-            "Запуск из ЛС будет подключён на следующем шаге.",
-            reply_markup=_quiz_kb(),
-        )
-        return
-
-    if text == BTN_QN_OPTIONS:
-        await _show_options_list(update, tg_id, 0)
-        return
-
-    if text == BTN_QN_ADD_OPTION:
-        qid = state["selected_question_id"]
-        if not qid:
-            await _show_main(update, tg_id)
-            return
-        opts = await _list_options(qid)
-        if len(opts) >= 10:
-            await update.message.reply_text("Достигнут максимум 10 вариантов.", reply_markup=_question_kb())
-            return
-        await _save_state(tg_id, awaiting="add_option_text")
-        await update.message.reply_text("Введи текст нового ответа (1–95 символов):")
-        return
-
-    if text == BTN_QN_EDIT_TEXT:
-        if not state["selected_question_id"]:
-            await _show_main(update, tg_id)
-            return
-        await _save_state(tg_id, awaiting="edit_q_text")
-        await update.message.reply_text("Введи новый текст вопроса (1–290 символов):")
-        return
-
-    if text == BTN_QN_EDIT_IMAGE:
-        if not state["selected_question_id"]:
-            await _show_main(update, tg_id)
-            return
-        await _save_state(tg_id, awaiting="edit_q_image")
-        await update.message.reply_text(
-            "Пришли URL картинки (http/https).\n"
-            "Для удаления картинки отправь «-» или «нет»."
-        )
-        return
-
-    if text == BTN_QN_EDIT_DURATION:
-        if not state["selected_question_id"]:
-            await _show_main(update, tg_id)
-            return
-        await _save_state(tg_id, awaiting="edit_q_duration")
-        await update.message.reply_text(
-            "Введи длительность до закрытия приёма ответов на вопрос (в секундах, 5–600):"
-        )
-        return
-
-    if text == BTN_QN_DELETE:
-        qid = state["selected_question_id"]
-        if qid:
-            async with session_scope() as s:
-                await s.execute(delete(QuestionOption).where(QuestionOption.question_id == qid))
-                await s.execute(delete(Question).where(Question.id == qid))
-            await _save_state(tg_id, selected_question_id=None, selected_option_id=None)
-            await _show_quiz_menu(update, tg_id)
-        else:
-            await _show_quiz_menu(update, tg_id)
-        return
-
-    if text == BTN_OPT_EDIT_TEXT:
-        if not state["selected_option_id"]:
-            await _show_main(update, tg_id)
-            return
-        await _save_state(tg_id, awaiting="edit_opt_text")
-        await update.message.reply_text("Введи новый текст ответа (1–95 символов):")
-        return
-
-    if text == BTN_OPT_SET_CORRECT:
-        oid = state["selected_option_id"]
-        o = await _get_option(oid)
-        if not o:
-            await _show_main(update, tg_id)
-            return
-        async with session_scope() as s:
-            rows = (
-                await s.execute(
-                    select(QuestionOption).where(QuestionOption.question_id == o.question_id)
-                )
-            ).scalars().all()
-            for r in rows:
-                r.is_correct = (r.id == oid)
-        await _show_option_menu(update, tg_id, "✅ Ответ назначен правильным.")
-        return
-
-    if text == BTN_OPT_SET_WRONG:
-        oid = state["selected_option_id"]
-        o = await _get_option(oid)
-        if not o:
-            await _show_main(update, tg_id)
-            return
-        if o.is_correct:
-            opts = await _list_options(o.question_id)
-            other_correct = any(x.is_correct and x.id != o.id for x in opts)
-            if not other_correct:
-                await update.message.reply_text(
-                    "У вопроса должен быть ровно один правильный ответ. "
-                    "Сначала назначь правильным другой вариант.",
-                    reply_markup=_option_kb(),
-                )
-                return
-        async with session_scope() as s:
-            row = await s.scalar(select(QuestionOption).where(QuestionOption.id == oid))
-            if row:
-                row.is_correct = False
-        await _show_option_menu(update, tg_id, "✅ Ответ отмечен как неправильный.")
-        return
-
-    if text == BTN_OPT_DELETE:
-        oid = state["selected_option_id"]
-        o = await _get_option(oid)
-        if o:
-            opts = await _list_options(o.question_id)
-            if len(opts) <= 2:
-                await update.message.reply_text(
-                    "Нельзя удалить ответ: должно остаться минимум 2 варианта.",
-                    reply_markup=_option_kb(),
-                )
-                return
-            async with session_scope() as s:
-                await s.execute(delete(QuestionOption).where(QuestionOption.id == oid))
-            await _save_state(tg_id, selected_option_id=None)
-            await _show_question_menu(update, tg_id, "🗑 Ответ удалён.")
-        else:
-            await _show_question_menu(update, tg_id)
-        return
-
-
-def register_private_handlers(app: Application) -> None:
-    app.add_handler(
-        CommandHandler("start", cmd_start_private, filters=filters.ChatType.PRIVATE)
-    )
-    app.add_handler(
-        MessageHandler(
-            filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND,
-            on_private_text,
-        )
-    )
+        for idx,
