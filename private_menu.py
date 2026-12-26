@@ -92,7 +92,10 @@ def _wizard_options_kb(has_min_two: bool) -> ReplyKeyboardMarkup:
     row = [KeyboardButton(BTN_ADD_MORE_OPTIONS)]
     if has_min_two:
         row.append(KeyboardButton(BTN_FINISH_OPTIONS))
-    return ReplyKeyboardMarkup([row, [KeyboardButton(BTN_BACK), KeyboardButton(BTN_MAIN)]], resize_keyboard=True)
+    return ReplyKeyboardMarkup(
+        [row, [KeyboardButton(BTN_BACK), KeyboardButton(BTN_MAIN)]],
+        resize_keyboard=True,
+    )
 
 
 async def _check_image_url(url: str) -> bool:
@@ -178,7 +181,58 @@ async def _show_main(update: Update) -> None:
     await update.effective_message.reply_text("Главное меню:", reply_markup=_main_kb())
 
 
-async def _show_quiz_list(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 0) -> None:
+async def _show_quiz_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    quiz_id = context.user_data.get("selected_quiz_id")
+    quiz = await _get_quiz(quiz_id) if quiz_id else None
+    if not quiz:
+        context.user_data.pop("selected_quiz_id", None)
+        await _show_main(update)
+        return
+    async with session_scope() as s:
+        qcnt = await s.scalar(
+            select(func.count(Question.id)).where(Question.quiz_id == quiz.id)
+        )
+    await update.effective_message.reply_text(
+        f"Викторина «{quiz.title}»\nВопросов: {qcnt}",
+        reply_markup=_quiz_kb(),
+    )
+
+
+async def _show_question_menu(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                              prefix: str = "") -> None:
+    qid = context.user_data.get("selected_question_id")
+    q = await _get_question(qid) if qid else None
+    if not q:
+        context.user_data.pop("selected_question_id", None)
+        await _show_quiz_menu(update, context)
+        return
+    opts = await _list_options(q.id)
+    text = (f"{prefix}\n\n" if prefix else "") + (
+        f"Вопрос: {q.text}\n"
+        f"Длительность: {q.duration_seconds}с\n"
+        f"Картинка: {q.image_url or 'нет'}\n"
+        f"Ответов: {len(opts)}"
+    )
+    await update.effective_message.reply_text(text, reply_markup=_question_kb())
+
+
+async def _show_option_menu(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                            prefix: str = "") -> None:
+    oid = context.user_data.get("selected_option_id")
+    o = await _get_option(oid) if oid else None
+    if not o:
+        context.user_data.pop("selected_option_id", None)
+        await _show_question_menu(update, context)
+        return
+    text = (f"{prefix}\n\n" if prefix else "") + (
+        f"Ответ: {o.text}\n"
+        f"Правильный: {'да' if o.is_correct else 'нет'}"
+    )
+    await update.effective_message.reply_text(text, reply_markup=_option_kb())
+
+
+async def _show_quiz_list(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                          page: int = 0) -> None:
     quizzes = await _list_quizzes()
     if not quizzes:
         context.user_data["list_type"] = None
@@ -219,7 +273,8 @@ async def _show_quiz_list(update: Update, context: ContextTypes.DEFAULT_TYPE, pa
     )
 
 
-async def _show_questions_list(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 0) -> None:
+async def _show_questions_list(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                               page: int = 0) -> None:
     quiz_id = context.user_data.get("selected_quiz_id")
     if not quiz_id:
         await _show_main(update)
@@ -265,7 +320,8 @@ async def _show_questions_list(update: Update, context: ContextTypes.DEFAULT_TYP
     )
 
 
-async def _show_options_list(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 0) -> None:
+async def _show_options_list(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                             page: int = 0) -> None:
     qid = context.user_data.get("selected_question_id")
     if not qid:
         await _show_main(update)
@@ -312,56 +368,6 @@ async def _show_options_list(update: Update, context: ContextTypes.DEFAULT_TYPE,
     )
 
 
-async def _show_quiz_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    quiz_id = context.user_data.get("selected_quiz_id")
-    quiz = await _get_quiz(quiz_id) if quiz_id else None
-    if not quiz:
-        context.user_data.pop("selected_quiz_id", None)
-        await _show_main(update)
-        return
-    async with session_scope() as s:
-        qcnt = await s.scalar(select(func.count(Question.id)).where(Question.quiz_id == quiz.id))
-    await update.effective_message.reply_text(
-        f"Викторина «{quiz.title}»\nВопросов: {qcnt}",
-        reply_markup=_quiz_kb(),
-    )
-
-
-async def _show_question_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, prefix: str = "") -> None:
-    qid = context.user_data.get("selected_question_id")
-    q = await _get_question(qid) if qid else None
-    if not q:
-        context.user_data.pop("selected_question_id", None)
-        await _show_quiz_menu(update, context)
-        return
-    opts = await _list_options(q.id)
-    text = (
-        f"{prefix}\n\n" if prefix else ""
-    ) + (
-        f"Вопрос: {q.text}\n"
-        f"Длительность: {q.duration_seconds}с\n"
-        f"Картинка: {q.image_url or 'нет'}\n"
-        f"Ответов: {len(opts)}"
-    )
-    await update.effective_message.reply_text(text, reply_markup=_question_kb())
-
-
-async def _show_option_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, prefix: str = "") -> None:
-    oid = context.user_data.get("selected_option_id")
-    o = await _get_option(oid) if oid else None
-    if not o:
-        context.user_data.pop("selected_option_id", None)
-        await _show_question_menu(update, context)
-        return
-    text = (
-        f"{prefix}\n\n" if prefix else ""
-    ) + (
-        f"Ответ: {o.text}\n"
-        f"Правильный: {'да' if o.is_correct else 'нет'}"
-    )
-    await update.effective_message.reply_text(text, reply_markup=_option_kb())
-
-
 async def cmd_start_private(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await ensure_user(update.effective_user)
     context.user_data.clear()
@@ -379,7 +385,100 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     text = (update.message.text or "").strip()
     awaiting = context.user_data.get("awaiting")
 
-    # ================= Ожидание ввода: ВИКТОРИНЫ =================
+    # ============================================================
+    # 0. Глобальные кнопки навигации (перехватываем ДО ввода текста)
+    # ============================================================
+    if text == BTN_MAIN:
+        context.user_data.pop("awaiting", None)
+        context.user_data.pop("selected_quiz_id", None)
+        context.user_data.pop("selected_question_id", None)
+        context.user_data.pop("selected_option_id", None)
+        await _show_main(update)
+        return
+
+    if text == BTN_BACK:
+        context.user_data.pop("awaiting", None)
+        if context.user_data.get("selected_option_id"):
+            context.user_data.pop("selected_option_id", None)
+            await _show_question_menu(update, context)
+            return
+        if context.user_data.get("selected_question_id"):
+            context.user_data.pop("selected_question_id", None)
+            await _show_quiz_menu(update, context)
+            return
+        if context.user_data.get("selected_quiz_id"):
+            await _show_quiz_menu(update, context)
+            return
+        await _show_main(update)
+        return
+
+    # ============================================================
+    # 1. Мастер добавления вариантов — кнопки мастера
+    # ============================================================
+    if awaiting == "wizard_add_option":
+        if text == BTN_ADD_MORE_OPTIONS:
+            await update.message.reply_text("Введи текст следующего варианта:")
+            return
+
+        if text == BTN_FINISH_OPTIONS:
+            qid = context.user_data.get("selected_question_id")
+            opts = await _list_options(qid) if qid else []
+            if len(opts) < 2:
+                await update.message.reply_text(
+                    "Нужно минимум 2 варианта ответа.",
+                    reply_markup=_wizard_options_kb(len(opts) >= 2),
+                )
+                return
+            context.user_data.pop("awaiting", None)
+            await update.message.reply_text(
+                "✅ Варианты сохранены. Теперь выбери правильный ответ из списка:"
+            )
+            await _show_options_list(update, context, 0)
+            return
+
+        # Иначе это текст нового варианта
+        if len(text) == 0 or len(text) > 95:
+            await update.message.reply_text(
+                "Текст ответа должен быть от 1 до 95 символов. Попробуй снова:",
+                reply_markup=_wizard_options_kb(False),
+            )
+            return
+
+        qid = context.user_data.get("selected_question_id")
+        if not qid:
+            context.user_data.pop("awaiting", None)
+            await _show_main(update)
+            return
+
+        cnt = len(await _list_options(qid))
+        if cnt >= 10:
+            await update.message.reply_text(
+                "Достигнут максимум 10 вариантов. Нажми «Завершить добавление ответов».",
+                reply_markup=_wizard_options_kb(True),
+            )
+            return
+
+        async with session_scope() as s:
+            max_pos = await s.scalar(
+                select(func.coalesce(func.max(QuestionOption.position), -1))
+                .where(QuestionOption.question_id == qid)
+            )
+            s.add(QuestionOption(
+                question_id=qid,
+                position=(max_pos or 0) + 1,
+                text=text,
+                is_correct=False,
+            ))
+        cnt += 1
+        await update.message.reply_text(
+            f"Вариант {cnt} добавлен. Введи следующий вариант или нажми «Завершить добавление ответов»:",
+            reply_markup=_wizard_options_kb(cnt >= 2),
+        )
+        return
+
+    # ============================================================
+    # 2. Ожидание ввода: ВИКТОРИНЫ
+    # ============================================================
     if awaiting == "add_quiz_title":
         title = await _unique_title(text)
         async with session_scope() as s:
@@ -407,7 +506,9 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _show_quiz_menu(update, context)
         return
 
-    # ================= Ожидание ввода: ВОПРОСЫ =================
+    # ============================================================
+    # 3. Ожидание ввода: ВОПРОСЫ
+    # ============================================================
     if awaiting == "add_q_text":
         if not text:
             await update.message.reply_text("Текст вопроса не может быть пустым. Введи текст:")
@@ -422,7 +523,8 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         async with session_scope() as s:
             max_pos = await s.scalar(
-                select(func.coalesce(func.max(Question.position), -1)).where(Question.quiz_id == quiz_id)
+                select(func.coalesce(func.max(Question.position), -1))
+                .where(Question.quiz_id == quiz_id)
             )
             q = Question(
                 quiz_id=quiz_id,
@@ -435,46 +537,11 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             new_qid = q.id
         context.user_data.pop("awaiting", None)
         context.user_data["selected_question_id"] = new_qid
-        context.user_data["wizard_options_count"] = 0
         context.user_data["awaiting"] = "wizard_add_option"
         await update.message.reply_text(
             "Вопрос создан. Теперь добавь варианты ответов (от 2 до 10).\n"
             "Введи текст варианта 1:",
             reply_markup=_wizard_options_kb(False),
-        )
-        return
-
-    if awaiting == "wizard_add_option":
-        if len(text) == 0 or len(text) > 95:
-            await update.message.reply_text("Текст ответа должен быть от 1 до 95 символов. Попробуй снова:")
-            return
-        qid = context.user_data.get("selected_question_id")
-        if not qid:
-            context.user_data.pop("awaiting", None)
-            await _show_main(update)
-            return
-        cnt = len(await _list_options(qid))
-        if cnt >= 10:
-            await update.message.reply_text(
-                "Достигнут максимум 10 вариантов. Нажми «Завершить добавление ответов».",
-                reply_markup=_wizard_options_kb(True),
-            )
-            return
-        async with session_scope() as s:
-            max_pos = await s.scalar(
-                select(func.coalesce(func.max(QuestionOption.position), -1)).where(QuestionOption.question_id == qid)
-            )
-            s.add(QuestionOption(
-                question_id=qid,
-                position=(max_pos or 0) + 1,
-                text=text,
-                is_correct=False,
-            ))
-        cnt += 1
-        context.user_data["wizard_options_count"] = cnt
-        await update.message.reply_text(
-            f"Вариант {cnt} добавлен. Введи следующий вариант или нажми «Завершить добавление ответов»:",
-            reply_markup=_wizard_options_kb(cnt >= 2),
         )
         return
 
@@ -492,7 +559,6 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if awaiting == "edit_q_image":
-        # Пустое сообщение / "-" / "нет" -> удалить картинку
         if text in ("", "-", "нет", "удалить"):
             qid = context.user_data.get("selected_question_id")
             async with session_scope() as s:
@@ -530,7 +596,9 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _show_question_menu(update, context, f"✅ Длительность установлена: {sec}с.")
         return
 
-    # ================= Ожидание ввода: ОТВЕТЫ =================
+    # ============================================================
+    # 4. Ожидание ввода: ОТВЕТЫ
+    # ============================================================
     if awaiting == "add_option_text":
         if not text or len(text) > 95:
             await update.message.reply_text("Текст ответа 1–95 символов:")
@@ -543,7 +611,8 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         async with session_scope() as s:
             max_pos = await s.scalar(
-                select(func.coalesce(func.max(QuestionOption.position), -1)).where(QuestionOption.question_id == qid)
+                select(func.coalesce(func.max(QuestionOption.position), -1))
+                .where(QuestionOption.question_id == qid)
             )
             o = QuestionOption(
                 question_id=qid,
@@ -572,7 +641,9 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _show_option_menu(update, context, "✅ Текст ответа обновлён.")
         return
 
-    # ================= ВЫБОР ИЗ СПИСКА (1. ..., 2. ...) =================
+    # ============================================================
+    # 5. Выбор из нумерованного списка
+    # ============================================================
     m = re.match(r"^(\d+)\.\s+(.*)$", text)
     if m:
         idx = int(m.group(1))
@@ -584,39 +655,24 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 context.user_data["selected_quiz_id"] = item_id
                 context.user_data.pop("selected_question_id", None)
                 context.user_data.pop("selected_option_id", None)
-                await update.message.reply_text(
-                    f"Выбрана викторина {idx}",
-                    reply_markup=_quiz_kb(),
-                )
+                await update.message.reply_text(f"Выбрана викторина {idx}", reply_markup=_quiz_kb())
                 await _show_quiz_menu(update, context)
                 return
             if ltype == "questions":
                 context.user_data["selected_question_id"] = item_id
                 context.user_data.pop("selected_option_id", None)
-                await update.message.reply_text(
-                    f"Выбран вопрос {idx}",
-                    reply_markup=_question_kb(),
-                )
+                await update.message.reply_text(f"Выбран вопрос {idx}", reply_markup=_question_kb())
                 await _show_question_menu(update, context)
                 return
             if ltype == "options":
                 context.user_data["selected_option_id"] = item_id
-                await update.message.reply_text(
-                    f"Выбран ответ {idx}",
-                    reply_markup=_option_kb(),
-                )
+                await update.message.reply_text(f"Выбран ответ {idx}", reply_markup=_option_kb())
                 await _show_option_menu(update, context)
                 return
 
-    # ================= НАВИГАЦИЯ И КНОПКИ =================
-    if text == BTN_MAIN:
-        context.user_data.pop("awaiting", None)
-        context.user_data.pop("selected_quiz_id", None)
-        context.user_data.pop("selected_question_id", None)
-        context.user_data.pop("selected_option_id", None)
-        await _show_main(update)
-        return
-
+    # ============================================================
+    # 6. Кнопки навигации списков
+    # ============================================================
     if text == BTN_QUIZ_LIST:
         await _show_quiz_list(update, context, 0)
         return
@@ -638,23 +694,9 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _show_options_list(update, context, page)
         return
 
-    if text == BTN_BACK:
-        context.user_data.pop("awaiting", None)
-        if context.user_data.get("selected_option_id"):
-            context.user_data.pop("selected_option_id", None)
-            await _show_question_menu(update, context)
-            return
-        if context.user_data.get("selected_question_id"):
-            context.user_data.pop("selected_question_id", None)
-            await _show_quiz_menu(update, context)
-            return
-        if context.user_data.get("selected_quiz_id"):
-            await _show_quiz_menu(update, context)
-            return
-        await _show_main(update)
-        return
-
-    # --- Кнопки меню викторины ---
+    # ============================================================
+    # 7. Меню викторины
+    # ============================================================
     if text == BTN_Q_QUESTIONS:
         await _show_questions_list(update, context, 0)
         return
@@ -694,7 +736,9 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
-    # --- Кнопки меню вопроса ---
+    # ============================================================
+    # 8. Меню вопроса
+    # ============================================================
     if text == BTN_QN_OPTIONS:
         await _show_options_list(update, context, 0)
         return
@@ -753,7 +797,9 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _show_quiz_menu(update, context)
         return
 
-    # --- Кнопки меню ответа ---
+    # ============================================================
+    # 9. Меню ответа
+    # ============================================================
     if text == BTN_OPT_EDIT_TEXT:
         if not context.user_data.get("selected_option_id"):
             await _show_main(update)
@@ -820,27 +866,6 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _show_question_menu(update, context, "🗑 Ответ удалён.")
         else:
             await _show_question_menu(update, context)
-        return
-
-    # --- Завершение мастера вариантов ---
-    if text == BTN_FINISH_OPTIONS:
-        qid = context.user_data.get("selected_question_id")
-        opts = await _list_options(qid) if qid else []
-        if len(opts) < 2:
-            await update.message.reply_text("Нужно минимум 2 варианта ответа.")
-            return
-        context.user_data.pop("awaiting", None)
-        await update.message.reply_text(
-            "Теперь выбери правильный ответ из списка:",
-            reply_markup=ReplyKeyboardRemove(),
-        )
-        await _show_options_list(update, context, 0)
-        return
-
-    if text == BTN_ADD_MORE_OPTIONS:
-        if context.user_data.get("awaiting") != "wizard_add_option":
-            return
-        await update.message.reply_text("Введи текст следующего варианта:")
         return
 
 
