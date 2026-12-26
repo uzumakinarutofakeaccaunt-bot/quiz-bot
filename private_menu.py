@@ -2,7 +2,7 @@ import math
 import re
 
 import aiohttp
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select
 from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.ext import (
     Application, CommandHandler, ContextTypes, MessageHandler, filters,
@@ -481,7 +481,6 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     state = await _load_state(tg_id)
     awaiting = state["awaiting"]
 
-    # 0. Глобальная навигация
     if text == BTN_MAIN:
         await _show_main(update, tg_id)
         return
@@ -502,14 +501,11 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _show_main(update, tg_id)
         return
 
-    # 1. Если пользователь нажал любую кнопку меню вместо ввода текста —
-    #    сбрасываем awaiting и идём обрабатывать кнопку дальше
     if awaiting is not None and text in MENU_BUTTONS:
         await _save_state(tg_id, awaiting=None)
         awaiting = None
         state["awaiting"] = None
 
-    # 2. Кнопки мастера вариантов (всегда работают при выбранном/восстановленном вопросе)
     if text in (BTN_ADD_MORE_OPTIONS, BTN_FINISH_OPTIONS):
         qid = state["selected_question_id"]
         if not qid:
@@ -554,7 +550,6 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _show_options_list(update, tg_id, 0)
         return
 
-    # 3. Ввод варианта в мастере
     if awaiting == "wizard_add_option":
         if len(text) == 0 or len(text) > 95:
             await update.message.reply_text(
@@ -599,7 +594,6 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
-    # 4. Ввод названия викторины / переименование
     if awaiting == "add_quiz_title":
         title = await _unique_title(text)
         async with session_scope() as s:
@@ -634,7 +628,6 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _show_quiz_menu(update, tg_id, f"✅ Новое название: «{title}»")
         return
 
-    # 5. Ввод вопроса / редактирование вопроса
     if awaiting == "add_q_text":
         if not text:
             await update.message.reply_text("Текст вопроса не может быть пустым. Введи текст:")
@@ -729,7 +722,6 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _show_question_menu(update, tg_id, f"✅ Длительность установлена: {sec}с.")
         return
 
-    # 6. Ввод ответа / редактирование ответа
     if awaiting == "add_option_text":
         if not text or len(text) > 95:
             await update.message.reply_text("Текст ответа 1–95 символов:")
@@ -775,7 +767,6 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _show_option_menu(update, tg_id, "✅ Текст ответа обновлён.")
         return
 
-    # 7. Выбор из нумерованного списка
     m = re.match(r"^(\d+)\.\s+(.*)$", text)
     if m:
         idx = int(m.group(1))
@@ -817,7 +808,6 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await _show_option_menu(update, tg_id)
                 return
 
-    # 8. Навигация списков
     if text == BTN_QUIZ_LIST:
         await _show_quiz_list(update, tg_id, 0)
         return
@@ -839,7 +829,6 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _show_options_list(update, tg_id, page)
         return
 
-    # 9. Меню викторины
     if text == BTN_Q_QUESTIONS:
         await _show_questions_list(update, tg_id, 0)
         return
@@ -878,7 +867,6 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
-    # 10. Меню вопроса
     if text == BTN_QN_OPTIONS:
         await _show_options_list(update, tg_id, 0)
         return
@@ -937,7 +925,6 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _show_quiz_menu(update, tg_id)
         return
 
-    # 11. Меню ответа
     if text == BTN_OPT_EDIT_TEXT:
         if not state["selected_option_id"]:
             await _show_main(update, tg_id)
@@ -953,14 +940,13 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _show_main(update, tg_id)
             return
         async with session_scope() as s:
-            await s.execute(
-                update(QuestionOption)
-                .where(QuestionOption.question_id == o.question_id)
-                .values(is_correct=False)
-            )
-            row = await s.scalar(select(QuestionOption).where(QuestionOption.id == oid))
-            if row:
-                row.is_correct = True
+            rows = (
+                await s.execute(
+                    select(QuestionOption).where(QuestionOption.question_id == o.question_id)
+                )
+            ).scalars().all()
+            for r in rows:
+                r.is_correct = (r.id == oid)
         await _show_option_menu(update, tg_id, "✅ Ответ назначен правильным.")
         return
 
