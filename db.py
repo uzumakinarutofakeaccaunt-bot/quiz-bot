@@ -6,8 +6,8 @@ from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 from dotenv import load_dotenv
 from sqlalchemy import (
-    BigInteger, DateTime, ForeignKey, Integer, String,
-    UniqueConstraint, func,
+    BigInteger, Boolean, DateTime, ForeignKey, Integer, String,
+    Text, UniqueConstraint, func,
 )
 from sqlalchemy.ext.asyncio import (
     AsyncSession, async_sessionmaker, create_async_engine,
@@ -35,7 +35,7 @@ def normalize_db_url(url: str) -> str:
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 DATABASE_URL = normalize_db_url(os.environ["DATABASE_URL"])
 PORT = int(os.getenv("PORT", "10000"))
-DEFAULT_TIME_PER_QUESTION = int(os.getenv("DEFAULT_TIME_PER_QUESTION", "20"))
+DEFAULT_TIME_PER_QUESTION = int(os.getenv("DEFAULT_TIME_PER_QUESTION", "60"))
 
 raw_admins = os.getenv("ADMIN_IDS", "")
 ADMIN_IDS: set[int] = {int(x.strip()) for x in raw_admins.split(",") if x.strip().isdigit()}
@@ -80,20 +80,46 @@ class Base(DeclarativeBase):
     pass
 
 
+# ---------- Пользователи ----------
+
 class User(Base):
     __tablename__ = "users"
     id: Mapped[int] = mapped_column(primary_key=True)
     tg_id: Mapped[int] = mapped_column(BigInteger, unique=True, index=True)
     username: Mapped[str | None] = mapped_column(String(64), nullable=True)
     first_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
+
+# ---------- Реестр групп и тем ----------
+
+class ChatRegistry(Base):
+    __tablename__ = "chats"
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    chat_type: Mapped[str] = mapped_column(String(32), default="group")
+    title: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    added_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class ChatTopic(Base):
+    __tablename__ = "chat_topics"
+    __table_args__ = (UniqueConstraint("chat_id", "thread_id", name="uq_chat_topic"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    thread_id: Mapped[int] = mapped_column(BigInteger)
+    name: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+# ---------- Викторины ----------
 
 class Quiz(Base):
     __tablename__ = "quizzes"
     id: Mapped[int] = mapped_column(primary_key=True)
-    title: Mapped[str] = mapped_column(String(128), unique=True, index=True)
-    time_per_question: Mapped[int] = mapped_column(Integer, default=DEFAULT_TIME_PER_QUESTION)
+    title: Mapped[str] = mapped_column(String(256), index=True)
     created_by_tg_id: Mapped[int] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
@@ -104,14 +130,25 @@ class Question(Base):
     quiz_id: Mapped[int] = mapped_column(
         ForeignKey("quizzes.id", ondelete="CASCADE"), index=True
     )
-    text: Mapped[str] = mapped_column(String(1024))
-    option1: Mapped[str] = mapped_column(String(256))
-    option2: Mapped[str] = mapped_column(String(256))
-    option3: Mapped[str] = mapped_column(String(256))
-    option4: Mapped[str] = mapped_column(String(256))
-    correct: Mapped[int] = mapped_column(Integer)  # 1..4
     position: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(Text)
+    image_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    duration_seconds: Mapped[int] = mapped_column(Integer, default=DEFAULT_TIME_PER_QUESTION)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
+
+class QuestionOption(Base):
+    __tablename__ = "question_options"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    question_id: Mapped[int] = mapped_column(
+        ForeignKey("questions.id", ondelete="CASCADE"), index=True
+    )
+    position: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(String(256))
+    is_correct: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+# ---------- Игры ----------
 
 class Game(Base):
     __tablename__ = "games"
@@ -120,34 +157,42 @@ class Game(Base):
         ForeignKey("quizzes.id", ondelete="CASCADE"), index=True
     )
     chat_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    thread_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     started_by_tg_id: Mapped[int] = mapped_column(BigInteger)
     started_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="active")  # active/finished/cancelled
 
 
-class GamePlayer(Base):
-    __tablename__ = "game_players"
+class GameParticipant(Base):
+    __tablename__ = "game_participants"
     __table_args__ = (UniqueConstraint("game_id", "tg_id", name="uq_gp_game_tg"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     game_id: Mapped[int] = mapped_column(
         ForeignKey("games.id", ondelete="CASCADE"), index=True
     )
     tg_id: Mapped[int] = mapped_column(BigInteger, index=True)
-    display_name: Mapped[str] = mapped_column(String(128))
-    score: Mapped[int] = mapped_column(Integer, default=0)
+    username: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    full_name: Mapped[str] = mapped_column(String(256))
+    correct_count: Mapped[int] = mapped_column(Integer, default=0)
     total_time_ms: Mapped[int] = mapped_column(Integer, default=0)
 
-class ChatTopic(Base):
-    __tablename__ = "chat_topics"
-    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
-    thread_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    set_by_tg_id: Mapped[int] = mapped_column(BigInteger)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
-class Setting(Base):
-    __tablename__ = "settings"
-    key: Mapped[str] = mapped_column(String(64), primary_key=True)
-    value: Mapped[str] = mapped_column(String(256))
+class GameAnswer(Base):
+    __tablename__ = "game_answers"
+    __table_args__ = (UniqueConstraint("game_id", "question_id", "tg_id", name="uq_ga_game_q_tg"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    game_id: Mapped[int] = mapped_column(
+        ForeignKey("games.id", ondelete="CASCADE"), index=True
+    )
+    question_id: Mapped[int] = mapped_column(Integer, index=True)
+    tg_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    chosen_option_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    is_correct: Mapped[bool] = mapped_column(Boolean, default=False)
+    time_ms: Mapped[int] = mapped_column(Integer, default=0)
+    answered_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
 async def init_db() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
