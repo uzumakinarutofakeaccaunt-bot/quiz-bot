@@ -29,7 +29,8 @@ async def upsert_chat(chat_id: int, chat_type: str, title: str | None,
             row.updated_at = func.now()
 
 
-async def upsert_topic(chat_id: int, thread_id: int | None) -> None:
+async def upsert_topic(chat_id: int, thread_id: int | None,
+                       name: str | None = None) -> None:
     if thread_id is None:
         return
     async with session_scope() as s:
@@ -40,8 +41,10 @@ async def upsert_topic(chat_id: int, thread_id: int | None) -> None:
             )
         )
         if row is None:
-            s.add(ChatTopic(chat_id=chat_id, thread_id=thread_id))
+            s.add(ChatTopic(chat_id=chat_id, thread_id=thread_id, name=name))
         else:
+            if name:
+                row.name = name
             row.last_seen_at = func.now()
 
 
@@ -53,6 +56,21 @@ async def has_active_game(chat_id: int) -> bool:
             )
         )
         return bool(cnt)
+
+
+async def on_forum_topic_created(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat:
+        return
+    ftc = getattr(msg, "forum_topic_created", None)
+    if not ftc:
+        return
+    thread_id = getattr(msg, "message_thread_id", None)
+    if thread_id is None:
+        return
+    await upsert_topic(chat.id, thread_id, name=ftc.name)
+    print(f"[topic] created chat={chat.id} thread={thread_id} name={ftc.name}", flush=True)
 
 
 async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -76,13 +94,12 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 .values(status="cancelled", finished_at=func.now())
             )
 
-        active = context.chat_data.get("active_game")
-        if active and getattr(active, "chat_id", None) == chat.id:
-            active.finished = True
-            task = getattr(active, "timer_task", None)
-            if task and not task.done():
-                task.cancel()
-            context.chat_data.pop("active_game", None)
+        active_games = context.bot_data.get("active_games")
+        if active_games and chat.id in active_games:
+            g = active_games.pop(chat.id)
+            g.finished = True
+            if g.timer_task and not g.timer_task.done():
+                g.timer_task.cancel()
 
         print(f"[chat] bot left {chat.id} ({chat.title})", flush=True)
 
@@ -157,7 +174,8 @@ async def cmd_quizzes_group(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await msg.reply_text("Запускать викторины могут только администраторы группы.")
         return
 
-    if await has_active_game(chat.id) or context.chat_data.get("active_game"):
+    active_games = context.bot_data.get("active_games") or {}
+    if await has_active_game(chat.id) or (chat.id in active_games and not active_games[chat.id].finished):
         await msg.reply_text("Викторина уже идёт.")
         return
 
@@ -248,12 +266,14 @@ async def on_gq_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await q.answer("Только администратор группы", show_alert=True)
             return
 
-        if await has_active_game(chat.id) or context.chat_data.get("active_game"):
+        active_games = context.bot_data.get("active_games") or {}
+        if await has_active_game(chat.id) or (chat.id in active_games and not active_games[chat.id].finished):
             await q.answer("Викторина уже идёт", show_alert=True)
             return
 
         await q.answer()
         thread_id = getattr(msg, "message_thread_id", None)
+        await upsert_topic(chat.id, thread_id)
         try:
             await msg.delete()
         except Exception:
@@ -261,7 +281,15 @@ async def on_gq_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
         from game import start_quiz_game
         try:
-            await start_quiz_game(update, context, quiz_id, thread_id)
+            ok, err = await start_quiz_game(
+                context, quiz_id, chat.id, thread_id, update.effective_user.id
+            )
+            if not ok:
+                await context.bot.send_message(
+                    chat_id=chat.id,
+                    message_thread_id=thread_id,
+                    text=err,
+                )
         except Exception as e:
             print(f"[groups] start_quiz_game error: {e!r}", flush=True)
             await context.bot.send_message(
