@@ -49,6 +49,11 @@ async def cancel_active_games_on_startup() -> None:
         )
 
 
+def get_active_game(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> ActiveGame | None:
+    games = context.bot_data.get("active_games") or {}
+    return games.get(chat_id)
+
+
 def _fit(text: str, max_len: int) -> str:
     text = (text or "").strip()
     if len(text) <= max_len:
@@ -68,12 +73,16 @@ def _format_numbered(text: str, number: int, max_len: int) -> str:
 
 
 async def _abort_game(context: ContextTypes.DEFAULT_TYPE, game: ActiveGame,
-                      user_message: str) -> None:
+                      user_message: str | None = None) -> None:
     if game.finished:
         return
     game.finished = True
     if game.timer_task and not game.timer_task.done():
         game.timer_task.cancel()
+
+    (context.bot_data.get("active_games") or {}).pop(game.chat_id, None)
+    if game.poll_id:
+        (context.bot_data.get("poll_map") or {}).pop(game.poll_id, None)
 
     try:
         async with session_scope() as s:
@@ -85,39 +94,19 @@ async def _abort_game(context: ContextTypes.DEFAULT_TYPE, game: ActiveGame,
     except Exception as e:
         print(f"[game] abort persist error: {e}", flush=True)
 
-    context.chat_data.pop("active_game", None)
-
-    try:
-        await context.bot.send_message(
-            chat_id=game.chat_id,
-            message_thread_id=game.thread_id,
-            text=user_message,
-        )
-    except Exception:
-        pass
-
-
-async def start_quiz_game(update: Update, context: ContextTypes.DEFAULT_TYPE,
-                          quiz_id: int, thread_id: int | None) -> None:
-    chat = update.effective_chat
-    user = update.effective_user
-
-    active = context.chat_data.get("active_game")
-    if active and not active.finished:
-        await context.bot.send_message(
-            chat_id=chat.id, message_thread_id=thread_id,
-            text="Викторина уже идёт.",
-        )
-        return
-
-    async with session_scope() as s:
-        quiz = await s.scalar(select(Quiz).where(Quiz.id == quiz_id))
-        if not quiz:
+    if user_message:
+        try:
             await context.bot.send_message(
-                chat_id=chat.id, message_thread_id=thread_id,
-                text="Викторина не найдена.",
+                chat_id=game.chat_id,
+                message_thread_id=game.thread_id,
+                text=user_message,
             )
-            return
+        except Exception:
+            pass
+
+
+async def _load_valid_questions(quiz_id: int) -> list[dict]:
+    async with session_scope() as s:
         q_rows = (
             await s.execute(
                 select(Question)
@@ -135,7 +124,9 @@ async def start_quiz_game(update: Update, context: ContextTypes.DEFAULT_TYPE,
                     .order_by(QuestionOption.position, QuestionOption.id)
                 )
             ).scalars().all()
-            if len(opts) < 2:
+            if len(opts) < 2 or len(opts) > 10:
+                continue
+            if sum(1 for o in opts if o.is_correct) != 1:
                 continue
             questions.append({
                 "id": q.id,
@@ -152,38 +143,69 @@ async def start_quiz_game(update: Update, context: ContextTypes.DEFAULT_TYPE,
                     for o in opts
                 ],
             })
+        return questions
 
-        if not questions:
-            await context.bot.send_message(
-                chat_id=chat.id, message_thread_id=thread_id,
-                text="В викторине нет корректных вопросов (нужно минимум 2 варианта ответа).",
+
+async def start_quiz_game(
+    context: ContextTypes.DEFAULT_TYPE,
+    quiz_id: int,
+    chat_id: int,
+    thread_id: int | None,
+    started_by_tg_id: int,
+) -> tuple[bool, str]:
+    active_games = context.bot_data.setdefault("active_games", {})
+    existing = active_games.get(chat_id)
+    if existing and not existing.finished:
+        return False, "Викторина уже идёт"
+
+    async with session_scope() as s:
+        active_cnt = await s.scalar(
+            select(func.count(Game.id)).where(
+                Game.chat_id == chat_id, Game.status == "active"
             )
-            return
+        )
+        if active_cnt:
+            return False, "Викторина уже идёт"
+
+        quiz = await s.scalar(select(Quiz).where(Quiz.id == quiz_id))
+        if not quiz:
+            return False, "Викторина не найдена"
+        quiz_title = quiz.title
+
+        questions = await _load_valid_questions(quiz_id)
+        if not questions:
+            return False, "В викторине нет корректных вопросов (нужно 2–10 вариантов и один правильный)."
 
         g = Game(
             quiz_id=quiz_id,
-            chat_id=chat.id,
+            chat_id=chat_id,
             thread_id=thread_id,
-            started_by_tg_id=user.id,
+            started_by_tg_id=started_by_tg_id,
             status="active",
         )
         s.add(g)
         await s.flush()
         game_id = g.id
-        quiz_title = quiz.title
 
     game = ActiveGame(
         game_id=game_id,
         quiz_id=quiz_id,
         quiz_title=quiz_title,
-        chat_id=chat.id,
+        chat_id=chat_id,
         thread_id=thread_id,
-        started_by=user.id,
+        started_by=started_by_tg_id,
         questions=questions,
     )
-    context.chat_data["active_game"] = game
-    print(f"[game] start game_id={game_id} quiz_id={quiz_id} questions={len(questions)}", flush=True)
+    active_games[chat_id] = game
+    print(
+        f"[game] start game_id={game_id} quiz_id={quiz_id} chat_id={chat_id} "
+        f"thread_id={thread_id} questions={len(questions)}",
+        flush=True,
+    )
     await _show_question(context, game)
+    if game.finished:
+        return False, "Не удалось отправить вопрос в чат."
+    return True, ""
 
 
 async def _show_question(context: ContextTypes.DEFAULT_TYPE, game: ActiveGame) -> None:
@@ -347,6 +369,8 @@ async def _finish_game(context: ContextTypes.DEFAULT_TYPE, game: ActiveGame,
         return
     game.finished = True
 
+    (context.bot_data.get("active_games") or {}).pop(game.chat_id, None)
+
     played_indices = sorted(game.question_answers.keys())
 
     stats = []
@@ -419,14 +443,36 @@ async def _finish_game(context: ContextTypes.DEFAULT_TYPE, game: ActiveGame,
     except Exception as e:
         print(f"[game] persist error: {e}", flush=True)
 
-    context.chat_data.pop("active_game", None)
+
+async def force_stop_active_game(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> bool:
+    active = get_active_game(context, chat_id)
+    if not active or active.finished:
+        return False
+
+    active.stopping = True
+    if active.timer_task and not active.timer_task.done():
+        active.timer_task.cancel()
+
+    if active.poll_id and active.poll_message_id:
+        try:
+            await context.bot.stop_poll(
+                chat_id=active.chat_id,
+                message_id=active.poll_message_id,
+            )
+        except BadRequest:
+            pass
+        (context.bot_data.get("poll_map") or {}).pop(active.poll_id, None)
+        active.question_answers[active.current_idx] = dict(active.current_answers)
+
+    await _close_question(context, active)
+    return True
 
 
 async def cmd_stop_game(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat = update.effective_chat
     user = update.effective_user
 
-    game: ActiveGame | None = context.chat_data.get("active_game")
+    game = get_active_game(context, chat.id)
     if not game or game.finished:
         await update.effective_message.reply_text("Нет активной викторины.")
         return
@@ -437,24 +483,7 @@ async def cmd_stop_game(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
-    game.stopping = True
-    if game.timer_task and not game.timer_task.done():
-        game.timer_task.cancel()
-
-    if game.poll_id and game.poll_message_id:
-        try:
-            await context.bot.stop_poll(
-                chat_id=game.chat_id,
-                message_id=game.poll_message_id,
-            )
-        except BadRequest:
-            pass
-        (context.bot_data.get("poll_map") or {}).pop(game.poll_id, None)
-
-    if game.poll_id:
-        game.question_answers[game.current_idx] = dict(game.current_answers)
-
-    await _finish_game(context, game, stopped=True)
+    await force_stop_active_game(context, chat.id)
 
 
 def register_game_handlers(app: Application) -> None:
