@@ -11,7 +11,8 @@ from telegram.ext import (
 from db import BOT_TOKEN, PORT, init_db
 from game import cancel_active_games_on_startup, register_game_handlers
 from groups import (
-    cmd_quizzes_group, on_gq_callback, on_my_chat_member, track_topic,
+    cmd_quizzes_group, on_forum_topic_created, on_gq_callback,
+    on_my_chat_member, track_topic,
 )
 from private_menu import register_private_handlers
 
@@ -33,6 +34,9 @@ def build_tg_app() -> Application:
         MessageHandler(filters.Regex(r"^/викторины(@\w+)?(\s|$)"), cmd_quizzes_group)
     )
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(
+        MessageHandler(filters.StatusUpdate.FORUM_TOPIC_CREATED, on_forum_topic_created)
+    )
     app.add_handler(CallbackQueryHandler(on_gq_callback, pattern=r"^gq:"))
     app.add_handler(
         MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, track_topic),
@@ -71,7 +75,7 @@ async def main() -> None:
     await tg_app.initialize()
     await tg_app.start()
     await tg_app.updater.start_polling(drop_pending_updates=True)
-    print("[boot] bot is running (Step 4: private quiz cabinet)", flush=True)
+    print("[boot] bot is running (Step 6: final)", flush=True)
 
     try:
         await asyncio.Event().wait()
