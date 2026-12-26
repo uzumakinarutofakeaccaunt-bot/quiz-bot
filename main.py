@@ -1,19 +1,53 @@
 import asyncio
+import traceback
 
 from aiohttp import web
 from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import (
+    Application, CallbackQueryHandler, ChatMemberHandler,
+    CommandHandler, ContextTypes, MessageHandler, filters,
+)
 
 from db import BOT_TOKEN, PORT, init_db
+from groups import (
+    cmd_quizzes_group, on_gq_callback, on_my_chat_member, track_topic,
+)
+from utils import ensure_user
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    print("[error] Exception while handling update:", flush=True)
+    traceback.print_exception(
+        type(context.error), context.error, context.error.__traceback__
+    )
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text("🛠 Бот обновляется до версии 2.0 по новому ТЗ. Скоро вернёмся!")
+    await ensure_user(update.effective_user)
+    if update.effective_chat.type == "private":
+        await update.message.reply_text(
+            "👋 Привет!\n\n"
+            "Запуск викторин — в группе командой /викторины.\n"
+            "Управление викторинами (создание, вопросы, ответы) появится в следующих обновлениях."
+        )
+    else:
+        await update.message.reply_text(
+            "👋 Бот готов к викторинам.\n"
+            "Администратор может запустить игру командой /викторины."
+        )
 
 
 def build_tg_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler(["викторины", "quizzes"], cmd_quizzes_group))
+    app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(CallbackQueryHandler(on_gq_callback, pattern=r"^gq:"))
+    app.add_handler(
+        MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, track_topic),
+        group=1,
+    )
+    app.add_error_handler(error_handler)
     return app
 
 
@@ -44,7 +78,7 @@ async def main() -> None:
     await tg_app.initialize()
     await tg_app.start()
     await tg_app.updater.start_polling(drop_pending_updates=True)
-    print("[boot] bot is running (maintenance stub)", flush=True)
+    print("[boot] bot is running (Step 2: groups + quiz selection)", flush=True)
 
     try:
         await asyncio.Event().wait()
