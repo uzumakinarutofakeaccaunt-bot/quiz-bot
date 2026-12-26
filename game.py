@@ -67,12 +67,43 @@ def _format_numbered(text: str, number: int, max_len: int) -> str:
     return prefix + text
 
 
+async def _abort_game(context: ContextTypes.DEFAULT_TYPE, game: ActiveGame,
+                      user_message: str) -> None:
+    if game.finished:
+        return
+    game.finished = True
+    if game.timer_task and not game.timer_task.done():
+        game.timer_task.cancel()
+
+    try:
+        async with session_scope() as s:
+            await s.execute(
+                update(Game).where(Game.id == game.game_id).values(
+                    status="cancelled", finished_at=func.now()
+                )
+            )
+    except Exception as e:
+        print(f"[game] abort persist error: {e}", flush=True)
+
+    context.chat_data.pop("active_game", None)
+
+    try:
+        await context.bot.send_message(
+            chat_id=game.chat_id,
+            message_thread_id=game.thread_id,
+            text=user_message,
+        )
+    except Exception:
+        pass
+
+
 async def start_quiz_game(update: Update, context: ContextTypes.DEFAULT_TYPE,
                           quiz_id: int, thread_id: int | None) -> None:
     chat = update.effective_chat
     user = update.effective_user
 
-    if context.chat_data.get("active_game") and not context.chat_data["active_game"].finished:
+    active = context.chat_data.get("active_game")
+    if active and not active.finished:
         await context.bot.send_message(
             chat_id=chat.id, message_thread_id=thread_id,
             text="Викторина уже идёт.",
@@ -183,17 +214,24 @@ async def _show_question(context: ContextTypes.DEFAULT_TYPE, game: ActiveGame) -
     open_period = max(5, min(600, duration + extra))
 
     t0 = time.monotonic()
-    msg = await context.bot.send_poll(
-        chat_id=game.chat_id,
-        message_thread_id=game.thread_id,
-        question=q_text,
-        options=opt_texts,
-        is_anonymous=False,
-        type=Poll.REGULAR,
-        allows_revoting=False,
-        hide_results_until_closes=True,
-        open_period=open_period,
-    )
+    try:
+        msg = await context.bot.send_poll(
+            chat_id=game.chat_id,
+            message_thread_id=game.thread_id,
+            question=q_text,
+            options=opt_texts,
+            is_anonymous=False,
+            type=Poll.REGULAR,
+            open_period=open_period,
+        )
+    except Exception as e:
+        print(f"[game] send_poll failed: {e!r}", flush=True)
+        await _abort_game(
+            context, game,
+            "Не удалось отправить вопрос. Викторина остановлена.",
+        )
+        return
+
     elapsed = time.monotonic() - t0
     sleep_time = max(1.0, open_period - elapsed)
     game.current_timer_sleep = sleep_time
