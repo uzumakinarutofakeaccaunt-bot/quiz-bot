@@ -188,6 +188,8 @@ class UserState(Base):
     list_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
     list_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
     list_page: Mapped[int] = mapped_column(Integer, default=0)
+    target_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    target_thread_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     
 class GameAnswer(Base):
