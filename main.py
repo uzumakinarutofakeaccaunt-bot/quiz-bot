@@ -9,6 +9,7 @@ from telegram.ext import (
 )
 
 from db import BOT_TOKEN, PORT, init_db
+from game import cancel_active_games_on_startup, register_game_handlers
 from groups import (
     cmd_quizzes_group, on_gq_callback, on_my_chat_member, track_topic,
 )
@@ -28,7 +29,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(
             "👋 Привет!\n\n"
             "Запуск викторин — в группе командой /quizzes (или текстом /викторины).\n"
-            "Управление викторинами (создание, вопросы, ответы) появится в следующих обновлениях."
+            "Остановка — /stop или /стоп."
         )
     else:
         await update.message.reply_text(
@@ -40,9 +41,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 def build_tg_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
-    # Латинская команда — для меню Telegram и корректной работы CommandHandler
     app.add_handler(CommandHandler("quizzes", cmd_quizzes_group))
-    # Кириллический триггер — обрабатываем как обычный текст
     app.add_handler(
         MessageHandler(filters.Regex(r"^/викторины(@\w+)?(\s|$)"), cmd_quizzes_group)
     )
@@ -52,6 +51,7 @@ def build_tg_app() -> Application:
         MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, track_topic),
         group=1,
     )
+    register_game_handlers(app)
     app.add_error_handler(error_handler)
     return app
 
@@ -75,7 +75,8 @@ async def start_health_server() -> web.AppRunner:
 async def main() -> None:
     print("[boot] initializing DB v2...", flush=True)
     await init_db()
-    print("[boot] DB v2 initialized (Neon)", flush=True)
+    await cancel_active_games_on_startup()
+    print("[boot] DB v2 initialized (Neon), active games cancelled", flush=True)
 
     tg_app = build_tg_app()
     runner = await start_health_server()
@@ -83,7 +84,7 @@ async def main() -> None:
     await tg_app.initialize()
     await tg_app.start()
     await tg_app.updater.start_polling(drop_pending_updates=True)
-    print("[boot] bot is running (Step 2: groups + quiz selection)", flush=True)
+    print("[boot] bot is running (Step 3: game engine)", flush=True)
 
     try:
         await asyncio.Event().wait()
