@@ -1,7 +1,10 @@
+import csv
+import io
 import math
 import re
 
 import aiohttp
+from openpyxl import load_workbook
 from sqlalchemy import delete, func, select
 from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.ext import (
@@ -129,6 +132,128 @@ def _launch_confirm_kb() -> ReplyKeyboardMarkup:
         ],
         resize_keyboard=True,
     )
+
+
+def _decode_bytes(data: bytes) -> str:
+    for enc in ("utf-8-sig", "utf-16", "utf-8"):
+        try:
+            s = data.decode(enc)
+            if any('А' <= ch <= 'я' or ch in 'Ёё' for ch in s) or len(s) < 50:
+                return s
+        except Exception:
+            pass
+
+    candidates = []
+    for enc in ("cp1251", "cp866"):
+        try:
+            s = data.decode(enc)
+            cyr = sum(1 for ch in s if 'А' <= ch <= 'я' or ch in 'Ёё')
+            weird = sum(1 for ch in s if ch in '©®Є¬Ќ¤¦')
+            candidates.append((cyr - weird * 3, s))
+        except Exception:
+            pass
+
+    if candidates:
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        return candidates[0][1]
+    raise ValueError("Не удалось определить кодировку файла.")
+
+
+def _parse_structured_rows(rows: list[list[str]]) -> list[dict]:
+    if not rows:
+        return []
+
+    header = [str(c).strip().lower() if c is not None else "" for c in rows[0]]
+    if "question" not in header or "correct" not in header:
+        return []
+
+    q_idx = header.index("question")
+    c_idx = header.index("correct")
+
+    opt_indices = []
+    for i, h in enumerate(header):
+        if i == q_idx or i == c_idx:
+            continue
+        if h.startswith("option") or h.startswith("вариант") or h.startswith("ответ"):
+            opt_indices.append(i)
+    if not opt_indices:
+        for i in range(len(header)):
+            if i not in (q_idx, c_idx):
+                opt_indices.append(i)
+
+    result = []
+    for row in rows[1:]:
+        if not row or all(v is None or str(v).strip() == "" for v in row):
+            continue
+        q_text = str(row[q_idx]).strip() if q_idx < len(row) and row[q_idx] is not None else ""
+        if not q_text:
+            continue
+        opts = []
+        for oi in opt_indices:
+            if oi < len(row) and row[oi] is not None and str(row[oi]).strip() != "":
+                opts.append(str(row[oi]).strip())
+        if len(opts) < 2 or len(opts) > 10:
+            raise ValueError(f"Вопрос «{q_text[:40]}…»: должно быть от 2 до 10 вариантов ответа.")
+        if len(q_text) > 290:
+            raise ValueError(f"Вопрос «{q_text[:40]}…» слишком длинный (макс. 290).")
+        for o in opts:
+            if len(o) > 95:
+                raise ValueError(f"Вариант «{o[:40]}…» слишком длинный (макс. 95).")
+
+        try:
+            correct_num = int(str(row[c_idx]).strip())
+        except Exception:
+            raise ValueError(f"Вопрос «{q_text[:40]}…»: в колонке correct должно быть число 1–{len(opts)}.")
+        if not (1 <= correct_num <= len(opts)):
+            raise ValueError(f"Вопрос «{q_text[:40]}…»: correct={correct_num} вне диапазона 1–{len(opts)}.")
+
+        result.append({
+            "text": q_text[:290],
+            "options": [
+                {"text": o[:95], "is_correct": (idx + 1 == correct_num)}
+                for idx, o in enumerate(opts)
+            ],
+        })
+    return result
+
+
+def _parse_file_questions(filename: str, data: bytes) -> list[dict]:
+    fname = (filename or "").lower()
+
+    if fname.endswith(".xlsx"):
+        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        try:
+            ws = wb.active
+            rows = [list(r) for r in ws.iter_rows(values_only=True)]
+        finally:
+            wb.close()
+        parsed = _parse_structured_rows(rows)
+        if not parsed:
+            raise ValueError("В XLSX не найдены колонки question, option1..., correct.")
+        return parsed
+
+    text = _decode_bytes(data)
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        raise ValueError("Файл пустой.")
+
+    first = lines[0]
+    if ";" in first or ("," in first and ("question" in first.lower() or "correct" in first.lower())):
+        delim = ";" if ";" in first else ","
+        rows = list(csv.reader(lines, delimiter=delim))
+        if "question" in [str(c).strip().lower() for c in rows[0]]:
+            parsed = _parse_structured_rows(rows)
+            if parsed:
+                return parsed
+
+    # Простой режим по ТЗ: 1 строка = текст вопроса
+    result = []
+    for idx, ln in enumerate(lines, start=1):
+        s = ln.strip()
+        if len(s) > 290:
+            raise ValueError(f"Строка {idx}: слишком длинный текст вопроса (макс. 290).")
+        result.append({"text": s, "options": []})
+    return result
 
 
 async def _load_state(tg_id: int) -> dict:
@@ -522,7 +647,6 @@ async def _show_launch_groups(update: Update, tg_id: int) -> None:
         await _proceed_after_group_selected(update, tg_id, groups[0].chat_id)
         return
 
-    total = len(groups)
     rows = []
     for i, g in enumerate(groups[:PAGE_SIZE], start=1):
         title = g.title or f"Группа {g.chat_id}"
@@ -654,37 +778,28 @@ async def on_private_document(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     fname = (doc.file_name or "").lower()
-    if not (fname.endswith(".txt") or fname.endswith(".csv")):
-        await update.message.reply_text("Поддерживаются только файлы .txt и .csv.")
-        return
-
-    file = await doc.get_file()
-    data = await file.download_as_bytearray()
-    try:
-        text = bytes(data).decode("utf-8")
-    except UnicodeDecodeError:
-        try:
-            text = bytes(data).decode("cp1251")
-        except Exception:
-            await update.message.reply_text("Не удалось прочитать файл. Сохрани его в кодировке UTF-8.")
+    if awaiting == "import_questions_file":
+        if not (fname.endswith(".txt") or fname.endswith(".csv") or fname.endswith(".xlsx")):
+            await update.message.reply_text("Поддерживаются .txt, .csv и .xlsx.")
+            return
+    else:
+        if not (fname.endswith(".txt") or fname.endswith(".csv")):
+            await update.message.reply_text("Поддерживаются только файлы .txt и .csv.")
             return
 
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if not lines:
-        await update.message.reply_text("Файл пустой.")
-        return
+    file = await doc.get_file()
+    data = bytes(await file.download_as_bytearray())
 
     if awaiting == "import_questions_file":
         quiz_id = state["selected_quiz_id"]
         if not quiz_id:
             await _show_main(update, tg_id)
             return
-        for idx, ln in enumerate(lines, start=1):
-            if len(ln) > 290:
-                await update.message.reply_text(
-                    f"Строка {idx}: слишком длинный текст вопроса (макс. 290 символов)."
-                )
-                return
+        try:
+            parsed = _parse_file_questions(doc.file_name or "", data)
+        except Exception as e:
+            await update.message.reply_text(f"❌ Ошибка файла: {e}")
+            return
 
         async with session_scope() as s:
             max_pos = await s.scalar(
@@ -692,68 +807,89 @@ async def on_private_document(update: Update, context: ContextTypes.DEFAULT_TYPE
                 .where(Question.quiz_id == quiz_id)
             )
             base_pos = (max_pos or 0) + 1
-            for i, ln in enumerate(lines):
-                s.add(Question(
+            for i, item in enumerate(parsed):
+                q = Question(
                     quiz_id=quiz_id,
                     position=base_pos + i,
-                    text=ln,
+                    text=item["text"],
                     duration_seconds=60,
-                ))
+                )
+                s.add(q)
+                await s.flush()
+                for oi, opt in enumerate(item.get("options") or []):
+                    s.add(QuestionOption(
+                        question_id=q.id,
+                        position=oi,
+                        text=opt["text"],
+                        is_correct=bool(opt["is_correct"]),
+                    ))
 
         await _save_state(tg_id, awaiting=None)
-        await update.message.reply_text(f"✅ Загружено вопросов: {len(lines)}.")
+        with_opts = sum(1 for x in parsed if x.get("options"))
+        if with_opts:
+            await update.message.reply_text(
+                f"✅ Загружено вопросов: {len(parsed)} (с вариантами ответа: {with_opts})."
+            )
+        else:
+            await update.message.reply_text(
+                f"✅ Загружено вопросов: {len(parsed)}. Добавь варианты в каждом вопросе через меню вопроса."
+            )
         await _show_quiz_menu(update, tg_id)
         return
 
-    if awaiting == "import_options_file":
-        qid = state["selected_question_id"]
-        if not qid:
-            await _show_main(update, tg_id)
-            return
-        opts: list[tuple[str, bool]] = []
-        for idx, ln in enumerate(lines, start=1):
-            is_correct = False
-            raw = ln
-            if raw.startswith("+"):
-                is_correct = True
-                raw = raw[1:].strip()
-            if not raw:
-                await update.message.reply_text(f"Строка {idx}: пустой текст варианта ответа.")
-                return
-            if len(raw) > 95:
-                await update.message.reply_text(
-                    f"Строка {idx}: слишком длинный вариант (макс. 95 символов)."
-                )
-                return
-            opts.append((raw, is_correct))
-
-        if not (2 <= len(opts) <= 10):
-            await update.message.reply_text(
-                f"Нужно от 2 до 10 вариантов ответа. В файле: {len(opts)}."
-            )
-            return
-
-        correct_cnt = sum(1 for _, c in opts if c)
-        if correct_cnt != 1:
-            await update.message.reply_text(
-                "Нужен ровно один правильный вариант (отметь его знаком «+» в начале строки)."
-            )
-            return
-
-        async with session_scope() as s:
-            await s.execute(delete(QuestionOption).where(QuestionOption.question_id == qid))
-            for i, (otext, is_corr) in enumerate(opts):
-                s.add(QuestionOption(
-                    question_id=qid,
-                    position=i,
-                    text=otext,
-                    is_correct=is_corr,
-                ))
-
-        await _save_state(tg_id, awaiting=None)
-        await update.message.reply_text(f"✅ Загружено ответов: {len(opts)}.")
-        await _show_question_menu(update, tg_id)
+    # import_options_file
+    qid = state["selected_question_id"]
+    if not qid:
+        await _show_main(update, tg_id)
         return
+    try:
+        text = _decode_bytes(data)
+    except Exception as e:
+        await update.message.reply_text(f"❌ {e}")
+        return
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        await update.message.reply_text("Файл пустой.")
+        return
+
+    opts: list[tuple[str, bool]] = []
+    for idx, ln in enumerate(lines, start=1):
+        is_correct = False
+        raw = ln
+        if raw.startswith("+"):
+            is_correct = True
+            raw = raw[1:].strip()
+        if not raw:
+            await update.message.reply_text(f"Строка {idx}: пустой текст варианта ответа.")
+            return
+        if len(raw) > 95:
+            await update.message.reply_text(f"Строка {idx}: слишком длинный вариант (макс. 95).")
+            return
+        opts.append((raw, is_correct))
+
+    if not (2 <= len(opts) <= 10):
+        await update.message.reply_text(f"Нужно от 2 до 10 вариантов ответа. В файле: {len(opts)}.")
+        return
+    if sum(1 for _, c in opts if c) != 1:
+        await update.message.reply_text(
+            "Нужен ровно один правильный вариант (отметь его знаком «+» в начале строки)."
+        )
+        return
+
+    async with session_scope() as s:
+        await s.execute(delete(QuestionOption).where(QuestionOption.question_id == qid))
+        for i, (otext, is_corr) in enumerate(opts):
+            s.add(QuestionOption(
+                question_id=qid,
+                position=i,
+                text=otext,
+                is_correct=is_corr,
+            ))
+
+    await _save_state(tg_id, awaiting=None)
+    await update.message.reply_text(f"✅ Загружено ответов: {len(opts)}.")
+    await _show_question_menu(update, tg_id)
 
 
 async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1216,8 +1352,9 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         await _save_state(tg_id, awaiting="import_questions_file")
         await update.message.reply_text(
-            "Пришли .txt или .csv файл.\n"
-            "Одна строка файла = текст одного вопроса (без длительности и нумерации).\n"
+            "Пришли .xlsx, .csv или .txt файл.\n\n"
+            "• Для табличного файла (Excel/CSV): колонки question | option1..optionN | correct (correct = 1..N).\n"
+            "• Для простого текста (по ТЗ): одна строка = текст одного вопроса.\n"
             "Отмена: /start"
         )
         return
