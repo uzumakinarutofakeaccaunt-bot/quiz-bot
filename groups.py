@@ -69,7 +69,6 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     elif status in (ChatMember.LEFT, ChatMember.KICKED):
         await upsert_chat(chat.id, chat.type, chat.title, active=False)
 
-        # Отменяем активные игры в этом чате
         async with session_scope() as s:
             await s.execute(
                 Game.__table__.update()
@@ -77,7 +76,6 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 .values(status="cancelled", finished_at=func.now())
             )
 
-        # Сбрасываем состояние в памяти, если есть
         active = context.chat_data.get("active_game")
         if active and getattr(active, "chat_id", None) == chat.id:
             active.finished = True
@@ -261,7 +259,7 @@ async def on_gq_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         except Exception:
             pass
 
-                from game import start_quiz_game
+        from game import start_quiz_game
         try:
             await start_quiz_game(update, context, quiz_id, thread_id)
         except Exception as e:
