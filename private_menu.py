@@ -386,7 +386,7 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     awaiting = context.user_data.get("awaiting")
 
     # ============================================================
-    # 0. Глобальные кнопки навигации (перехватываем ДО ввода текста)
+    # 0. Глобальные кнопки навигации
     # ============================================================
     if text == BTN_MAIN:
         context.user_data.pop("awaiting", None)
@@ -413,30 +413,51 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     # ============================================================
-    # 1. Мастер добавления вариантов — кнопки мастера
+    # 1. Кнопки мастера вариантов — работают всегда при выбранном вопросе
+    # ============================================================
+    if text == BTN_ADD_MORE_OPTIONS:
+        qid = context.user_data.get("selected_question_id")
+        if not qid:
+            await _show_main(update)
+            return
+        opts = await _list_options(qid)
+        if len(opts) >= 10:
+            await update.message.reply_text(
+                "Достигнут максимум 10 вариантов.",
+                reply_markup=_wizard_options_kb(True),
+            )
+            return
+        context.user_data["awaiting"] = "wizard_add_option"
+        await update.message.reply_text(
+            "Введи текст следующего варианта:",
+            reply_markup=_wizard_options_kb(len(opts) >= 2),
+        )
+        return
+
+    if text == BTN_FINISH_OPTIONS:
+        context.user_data.pop("awaiting", None)
+        qid = context.user_data.get("selected_question_id")
+        if not qid:
+            await _show_main(update)
+            return
+        opts = await _list_options(qid)
+        if len(opts) < 2:
+            context.user_data["awaiting"] = "wizard_add_option"
+            await update.message.reply_text(
+                "Нужно минимум 2 варианта ответа. Добавь ещё вариант:",
+                reply_markup=_wizard_options_kb(False),
+            )
+            return
+        await update.message.reply_text(
+            "✅ Варианты сохранены. Теперь выбери правильный ответ из списка:"
+        )
+        await _show_options_list(update, context, 0)
+        return
+
+    # ============================================================
+    # 2. Мастер добавления вариантов (ввод текста)
     # ============================================================
     if awaiting == "wizard_add_option":
-        if text == BTN_ADD_MORE_OPTIONS:
-            await update.message.reply_text("Введи текст следующего варианта:")
-            return
-
-        if text == BTN_FINISH_OPTIONS:
-            qid = context.user_data.get("selected_question_id")
-            opts = await _list_options(qid) if qid else []
-            if len(opts) < 2:
-                await update.message.reply_text(
-                    "Нужно минимум 2 варианта ответа.",
-                    reply_markup=_wizard_options_kb(len(opts) >= 2),
-                )
-                return
-            context.user_data.pop("awaiting", None)
-            await update.message.reply_text(
-                "✅ Варианты сохранены. Теперь выбери правильный ответ из списка:"
-            )
-            await _show_options_list(update, context, 0)
-            return
-
-        # Иначе это текст нового варианта
         if len(text) == 0 or len(text) > 95:
             await update.message.reply_text(
                 "Текст ответа должен быть от 1 до 95 символов. Попробуй снова:",
@@ -477,7 +498,7 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     # ============================================================
-    # 2. Ожидание ввода: ВИКТОРИНЫ
+    # 3. Ожидание ввода: ВИКТОРИНЫ
     # ============================================================
     if awaiting == "add_quiz_title":
         title = await _unique_title(text)
@@ -507,7 +528,7 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     # ============================================================
-    # 3. Ожидание ввода: ВОПРОСЫ
+    # 4. Ожидание ввода: ВОПРОСЫ
     # ============================================================
     if awaiting == "add_q_text":
         if not text:
@@ -597,7 +618,7 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     # ============================================================
-    # 4. Ожидание ввода: ОТВЕТЫ
+    # 5. Ожидание ввода: ОТВЕТЫ
     # ============================================================
     if awaiting == "add_option_text":
         if not text or len(text) > 95:
@@ -642,7 +663,7 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     # ============================================================
-    # 5. Выбор из нумерованного списка
+    # 6. Выбор из нумерованного списка
     # ============================================================
     m = re.match(r"^(\d+)\.\s+(.*)$", text)
     if m:
@@ -671,7 +692,7 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 return
 
     # ============================================================
-    # 6. Кнопки навигации списков
+    # 7. Кнопки навигации списков
     # ============================================================
     if text == BTN_QUIZ_LIST:
         await _show_quiz_list(update, context, 0)
@@ -695,7 +716,7 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     # ============================================================
-    # 7. Меню викторины
+    # 8. Меню викторины
     # ============================================================
     if text == BTN_Q_QUESTIONS:
         await _show_questions_list(update, context, 0)
@@ -737,7 +758,7 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     # ============================================================
-    # 8. Меню вопроса
+    # 9. Меню вопроса
     # ============================================================
     if text == BTN_QN_OPTIONS:
         await _show_options_list(update, context, 0)
@@ -798,7 +819,7 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     # ============================================================
-    # 9. Меню ответа
+    # 10. Меню ответа
     # ============================================================
     if text == BTN_OPT_EDIT_TEXT:
         if not context.user_data.get("selected_option_id"):
