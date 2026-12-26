@@ -255,13 +255,14 @@ async def on_gq_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             return
 
         await q.answer()
+        thread_id = getattr(msg, "message_thread_id", None)
         try:
-            await msg.edit_text(
-                "✅ Викторина подтверждена.\n"
-                "Движок вопросов будет подключён на следующем шаге."
-            )
+            await msg.delete()
         except Exception:
             pass
+
+        from game import start_quiz_game
+        await start_quiz_game(update, context, quiz_id, thread_id)
         return
 
     await q.answer()
