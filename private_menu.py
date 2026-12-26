@@ -13,7 +13,7 @@ from telegram.ext import (
 
 from db import (
     ChatRegistry, ChatTopic, Question, QuestionOption, Quiz, UserState,
-    session_scope,
+    is_editor, session_scope,
 )
 from utils import ensure_user
 
@@ -761,6 +761,12 @@ async def _show_launch_confirm(update: Update, tg_id: int, chat_id: int,
 
 
 async def cmd_start_private(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_editor(update.effective_user.id):
+        await update.effective_message.reply_text(
+            "Доступ к управлению викторинами ограничен. Обратитесь к владельцу бота."
+        )
+        return
+
     await ensure_user(update.effective_user)
     await _clear_quiz_state(update.effective_user.id)
     await update.effective_message.reply_text(
@@ -771,6 +777,11 @@ async def cmd_start_private(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 async def on_private_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat.type != "private":
+        return
+    if not is_editor(update.effective_user.id):
+        await update.effective_message.reply_text(
+            "Доступ к управлению викторинами ограничен."
+        )
         return
 
     await ensure_user(update.effective_user)
@@ -910,6 +921,11 @@ async def on_private_document(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat.type != "private":
+        return
+    if not is_editor(update.effective_user.id):
+        await update.effective_message.reply_text(
+            "Доступ к управлению викторинами ограничен."
+        )
         return
 
     await ensure_user(update.effective_user)
