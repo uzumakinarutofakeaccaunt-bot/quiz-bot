@@ -1,136 +1,92 @@
 import asyncio
+import re
 import time
 from dataclasses import dataclass, field
 
-from sqlalchemy import func, select, text
-from telegram import (
-    ChatMember, InlineKeyboardButton, InlineKeyboardMarkup, Poll, Update,
-)
+from sqlalchemy import func, select, update
+from telegram import Poll, Update
 from telegram.error import BadRequest
 from telegram.ext import (
-    Application, CallbackQueryHandler, CommandHandler, ContextTypes,
-    PollAnswerHandler,
+    Application, CommandHandler, ContextTypes, MessageHandler,
+    PollAnswerHandler, filters,
 )
 
 from db import (
-    ChatTopic, Game, GamePlayer, Question, Quiz, User,
-    is_admin, session_scope,
+    Game, GameAnswer, GameParticipant, Question, QuestionOption, Quiz,
+    engine, session_scope,
 )
-
-
-# ---------- Состояние игры ----------
-
-@dataclass
-class PlayerState:
-    tg_id: int
-    display_name: str
-    score: int = 0
-    total_time_ms: int = 0
+from utils import ensure_user, is_chat_admin_or_bot_admin
 
 
 @dataclass
-class GameState:
-    chat_id: int
+class ActiveGame:
+    game_id: int
     quiz_id: int
     quiz_title: str
-    questions: list[dict]
-    time_per_question: int
+    chat_id: int
+    thread_id: int | None
     started_by: int
-    thread_id: int | None = None
+    questions: list[dict]
     current_idx: int = 0
-    message_id: int | None = None
     poll_id: str | None = None
+    poll_message_id: int | None = None
     question_started_at: float = 0.0
-    answered: set[int] = field(default_factory=set)
     current_answers: dict[int, tuple[int, int]] = field(default_factory=dict)
-    players: dict[int, PlayerState] = field(default_factory=dict)
+    question_answers: dict[int, dict[int, tuple[int, int]]] = field(default_factory=dict)
+    participants: dict[int, dict] = field(default_factory=dict)
     timer_task: asyncio.Task | None = None
-    current_timer_sleep: float = 20.0
-    revealing: bool = False
+    current_timer_sleep: float = 0.0
     finished: bool = False
+    stopping: bool = False
 
 
-# ---------- Проверки прав и ветки ----------
-
-async def _is_chat_admin_or_bot_admin(update: Update) -> bool:
-    user = update.effective_user
-    chat = update.effective_chat
-    if user is None or chat is None:
-        return False
-    if is_admin(user.id):
-        return True
-    if chat.type == "private":
-        return False
-    try:
-        member = await chat.get_member(user.id)
-        return member.status in (ChatMember.ADMINISTRATOR, ChatMember.OWNER)
-    except Exception as e:
-        print(f"[chat_admin_check] error: {e}", flush=True)
-        return False
-
-
-async def get_chat_topic(chat_id: int) -> tuple[bool, int | None]:
-    async with session_scope() as s:
-        row = await s.scalar(select(ChatTopic).where(ChatTopic.chat_id == chat_id))
-        if row is None:
-            return False, None
-        return True, row.thread_id
-
-
-async def set_chat_topic(chat_id: int, thread_id: int | None, tg_id: int) -> None:
-    async with session_scope() as s:
-        row = await s.scalar(select(ChatTopic).where(ChatTopic.chat_id == chat_id))
-        if row is None:
-            s.add(ChatTopic(chat_id=chat_id, thread_id=thread_id, set_by_tg_id=tg_id))
-        else:
-            row.thread_id = thread_id
-            row.set_by_tg_id = tg_id
-
-
-async def clear_chat_topic(chat_id: int) -> bool:
-    async with session_scope() as s:
-        row = await s.scalar(select(ChatTopic).where(ChatTopic.chat_id == chat_id))
-        if row is None:
-            return False
-        await s.delete(row)
-        return True
-
-
-# ---------- Запросы к БД ----------
-
-async def ensure_user(tg_user) -> None:
-    try:
-        async with session_scope() as s:
-            user = await s.scalar(select(User).where(User.tg_id == tg_user.id))
-            if user is None:
-                s.add(User(
-                    tg_id=tg_user.id,
-                    username=tg_user.username,
-                    first_name=tg_user.first_name,
-                ))
-            else:
-                user.username = tg_user.username
-                user.first_name = tg_user.first_name
-    except Exception as e:
-        print(f"[ensure_user] error: {e}", flush=True)
-
-
-async def _list_quizzes():
-    async with session_scope() as s:
-        stmt = (
-            select(Quiz, func.count(Question.id))
-            .outerjoin(Question)
-            .group_by(Quiz.id)
-            .order_by(Quiz.id)
+async def cancel_active_games_on_startup() -> None:
+    async with engine.begin() as conn:
+        await conn.execute(
+            update(Game).where(Game.status == "active").values(
+                status="cancelled", finished_at=func.now()
+            )
         )
-        return (await s.execute(stmt)).all()
 
 
-async def _load_quiz(quiz_id: int) -> dict | None:
+def _fit(text: str, max_len: int) -> str:
+    text = (text or "").strip()
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 1] + "…"
+
+
+def _format_numbered(text: str, number: int, max_len: int) -> str:
+    text = (text or "").strip()
+    if re.match(r"^\d+[\.\)]\s+", text):
+        return _fit(text, max_len)
+    prefix = f"{number}. "
+    available = max_len - len(prefix)
+    if len(text) > available:
+        text = text[: max(1, available - 1)] + "…"
+    return prefix + text
+
+
+async def start_quiz_game(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                          quiz_id: int, thread_id: int | None) -> None:
+    chat = update.effective_chat
+    user = update.effective_user
+
+    if context.chat_data.get("active_game") and not context.chat_data["active_game"].finished:
+        await context.bot.send_message(
+            chat_id=chat.id, message_thread_id=thread_id,
+            text="Викторина уже идёт.",
+        )
+        return
+
     async with session_scope() as s:
         quiz = await s.scalar(select(Quiz).where(Quiz.id == quiz_id))
         if not quiz:
-            return None
+            await context.bot.send_message(
+                chat_id=chat.id, message_thread_id=thread_id,
+                text="Викторина не найдена.",
+            )
+            return
         q_rows = (
             await s.execute(
                 select(Question)
@@ -138,355 +94,132 @@ async def _load_quiz(quiz_id: int) -> dict | None:
                 .order_by(Question.position, Question.id)
             )
         ).scalars().all()
-        return {
-            "id": quiz.id,
-            "title": quiz.title,
-            "time_per_question": quiz.time_per_question,
-            "questions": [
-                {
-                    "id": q.id,
-                    "text": q.text,
-                    "option1": q.option1,
-                    "option2": q.option2,
-                    "option3": q.option3,
-                    "option4": q.option4,
-                    "correct": q.correct,
-                }
-                for q in q_rows
-            ],
-        }
 
-
-async def _get_latest_quiz() -> dict | None:
-    async with session_scope() as s:
-        quiz = await s.scalar(
-            select(Quiz).order_by(Quiz.created_at.desc(), Quiz.id.desc()).limit(1)
-        )
-        if not quiz:
-            return None
-        quiz_id = quiz.id
-    return await _load_quiz(quiz_id)
-
-
-async def _persist_game(state: GameState, players: list[PlayerState]) -> None:
-    try:
-        async with session_scope() as s:
-            g = Game(
-                quiz_id=state.quiz_id,
-                chat_id=state.chat_id,
-                started_by_tg_id=state.started_by,
-                finished_at=func.now(),
-            )
-            s.add(g)
-            await s.flush()
-            for p in players:
-                s.add(
-                    GamePlayer(
-                        game_id=g.id,
-                        tg_id=p.tg_id,
-                        display_name=p.display_name,
-                        score=p.score,
-                        total_time_ms=p.total_time_ms,
-                    )
+        questions = []
+        for q in q_rows:
+            opts = (
+                await s.execute(
+                    select(QuestionOption)
+                    .where(QuestionOption.question_id == q.id)
+                    .order_by(QuestionOption.position, QuestionOption.id)
                 )
-    except Exception as e:
-        print(f"[persist_game] error: {e}", flush=True)
+            ).scalars().all()
+            if len(opts) < 2:
+                continue
+            questions.append({
+                "id": q.id,
+                "text": q.text,
+                "image_url": q.image_url,
+                "duration": max(5, min(600, q.duration_seconds or 60)),
+                "options": [
+                    {
+                        "id": o.id,
+                        "position": o.position,
+                        "text": o.text,
+                        "is_correct": o.is_correct,
+                    }
+                    for o in opts
+                ],
+            })
 
-
-# ---------- Клавиатуры ----------
-
-def _top_quizzes_kb(quizzes) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(q.title[:64], callback_data=f"top:{q.id}")]
-        for q, _ in quizzes
-    ])
-
-
-# ---------- /set_topic и /unset_topic ----------
-
-async def cmd_set_topic(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chat = update.effective_chat
-    if chat.type == "private":
-        await update.message.reply_text("Команда работает только в группах/супергруппах.")
-        return
-    if not await _is_chat_admin_or_bot_admin(update):
-        await update.message.reply_text("Только администратор чата может настроить ветку.")
-        return
-
-    thread_id = update.effective_message.message_thread_id
-    await set_chat_topic(chat.id, thread_id, update.effective_user.id)
-
-    if thread_id is None:
-        await update.message.reply_text(
-            "✅ Квизы в этом чате привязаны к текущей ветке (общий чат / General).\n"
-            "Если нужна отдельная ветка — зайди в неё и отправь /set_topic ещё раз."
-        )
-    else:
-        await update.message.reply_text(
-            f"✅ Квизы в этом чате привязаны к этой ветке (thread_id={thread_id})."
-        )
-
-
-async def cmd_unset_topic(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chat = update.effective_chat
-    if chat.type == "private":
-        return
-    if not await _is_chat_admin_or_bot_admin(update):
-        await update.message.reply_text("Только администратор чата.")
-        return
-    ok = await clear_chat_topic(chat.id)
-    await update.message.reply_text(
-        "Привязка ветки удалена." if ok else "Привязки для этого чата не было."
-    )
-
-
-# ---------- /quiz ----------
-
-async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await ensure_user(update.effective_user)
-    chat = update.effective_chat
-    user = update.effective_user
-
-    if chat.type == "private":
-        if not is_admin(user.id):
-            await update.message.reply_text("В личке запускать квиз может только админ бота.")
-            return
-        thread_id = None
-    else:
-        if not await _is_chat_admin_or_bot_admin(update):
-            await update.message.reply_text("Запускать квиз может только администратор чата.")
-            return
-
-        current_thread = update.effective_message.message_thread_id
-        found, allowed_thread = await get_chat_topic(chat.id)
-        if not found:
-            await update.message.reply_text(
-                "В этом чате ещё не настроена ветка для квизов.\n"
-                "Админ чата должен зайти в нужную ветку и отправить /set_topic."
+        if not questions:
+            await context.bot.send_message(
+                chat_id=chat.id, message_thread_id=thread_id,
+                text="В викторине нет корректных вопросов (нужно минимум 2 варианта ответа).",
             )
             return
-        if current_thread != allowed_thread:
-            await update.message.reply_text(
-                "Квизы разрешено запускать только в специально отведённой ветке."
-            )
-            return
-        thread_id = current_thread
 
-    quiz = await _get_latest_quiz()
-    if not quiz or not quiz["questions"]:
-        await update.message.reply_text("Квизов пока нет. Админ должен загрузить Excel.")
-        return
-
-    try:
-        await update.message.delete()
-    except BadRequest:
-        pass
-
-    await _start_quiz(update, context, quiz["id"], thread_id, old_message=None)
-
-
-async def _start_quiz(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    quiz_id: int,
-    thread_id: int | None,
-    old_message=None,
-) -> None:
-    chat = update.effective_chat
-    chat_id = chat.id
-    user = update.effective_user
-
-    existing = context.chat_data.get("game")
-    if existing and not existing.finished:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            message_thread_id=thread_id,
-            text="В этом чате уже идёт квиз. /stop — остановить.",
+        g = Game(
+            quiz_id=quiz_id,
+            chat_id=chat.id,
+            thread_id=thread_id,
+            started_by_tg_id=user.id,
+            status="active",
         )
-        return
+        s.add(g)
+        await s.flush()
+        game_id = g.id
+        quiz_title = quiz.title
 
-    quiz = await _load_quiz(quiz_id)
-    if not quiz or not quiz["questions"]:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            message_thread_id=thread_id,
-            text="Квиз недоступен.",
-        )
-        return
-
-    await ensure_user(user)
-
-    state = GameState(
-        chat_id=chat_id,
-        quiz_id=quiz["id"],
-        quiz_title=quiz["title"],
-        questions=quiz["questions"],
-        time_per_question=quiz["time_per_question"],
-        started_by=user.id,
+    game = ActiveGame(
+        game_id=game_id,
+        quiz_id=quiz_id,
+        quiz_title=quiz_title,
+        chat_id=chat.id,
         thread_id=thread_id,
+        started_by=user.id,
+        questions=questions,
     )
-    context.chat_data["game"] = state
-
-    print(
-        f"[game] start quiz_id={quiz['id']} time_per_question={quiz['time_per_question']}s",
-        flush=True,
-    )
-
-    if old_message is not None:
-        try:
-            await old_message.delete()
-        except BadRequest:
-            pass
-
-    await context.bot.send_message(
-        chat_id=chat_id,
-        message_thread_id=thread_id,
-        text=f"🚀 Квиз «{quiz['title']}» начинается прямо сейчас!",
-    )
-
-    await asyncio.sleep(1.2)
-    await _show_question(context, state)
+    context.chat_data["active_game"] = game
+    print(f"[game] start game_id={game_id} quiz_id={quiz_id} questions={len(questions)}", flush=True)
+    await _show_question(context, game)
 
 
-async def on_quiz_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    chat = update.effective_chat
-    user = update.effective_user
-
-    if chat.type == "private":
-        if not is_admin(user.id):
-            await q.answer("Только админ бота", show_alert=True)
-            return
-        thread_id = None
-    else:
-        if not await _is_chat_admin_or_bot_admin(update):
-            await q.answer("Только администратор чата может запускать квиз", show_alert=True)
-            return
-        current_thread = update.effective_message.message_thread_id
-        found, allowed_thread = await get_chat_topic(chat.id)
-        if not found or current_thread != allowed_thread:
-            await q.answer("Эта ветка не активна для квизов", show_alert=True)
-            return
-        thread_id = current_thread
-
-    await q.answer()
-    quiz_id = int(q.data.split(":")[1])
-    await _start_quiz(update, context, quiz_id, thread_id, old_message=q.message)
-
-
-async def on_quiz_go(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    chat = update.effective_chat
-    user = update.effective_user
-
-    if chat.type == "private":
-        if not is_admin(user.id):
-            await q.answer("Только админ бота", show_alert=True)
-            return
-        thread_id = None
-    else:
-        if not await _is_chat_admin_or_bot_admin(update):
-            await q.answer("Запускать квиз может только администратор чата", show_alert=True)
-            return
-        current_thread = update.effective_message.message_thread_id
-        found, allowed_thread = await get_chat_topic(chat.id)
-        if not found or current_thread != allowed_thread:
-            await q.answer("Квизы разрешены только в отведённой ветке", show_alert=True)
-            return
-        thread_id = current_thread
-
-    await q.answer()
-    quiz_id = int(q.data.split(":")[1])
-    await _start_quiz(update, context, quiz_id, thread_id, old_message=q.message)
-
-
-async def on_quiz_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    await q.answer()
-    try:
-        await q.message.delete()
-    except BadRequest:
-        await q.message.edit_text("Отменено.")
-
-
-# ---------- Показ вопроса (нативный Telegram Quiz Poll) ----------
-
-async def _show_question(context: ContextTypes.DEFAULT_TYPE, state: GameState) -> None:
-    if state.finished:
+async def _show_question(context: ContextTypes.DEFAULT_TYPE, game: ActiveGame) -> None:
+    if game.finished:
         return
 
-    q = state.questions[state.current_idx]
-    raw_options = [q["option1"], q["option2"], q["option3"], q["option4"]]
-    poll_options = [opt[:100] for opt in raw_options]
+    q = game.questions[game.current_idx]
+    options = q["options"]
 
-    prefix = f"Вопрос {state.current_idx + 1}/{len(state.questions)}: "
-    max_q_len = 300 - len(prefix)
-    q_text = q["text"]
-    if len(q_text) > max_q_len:
-        q_text = q_text[: max_q_len - 1] + "…"
-    question_text = prefix + q_text
+    if q.get("image_url"):
+        try:
+            await context.bot.send_photo(
+                chat_id=game.chat_id,
+                message_thread_id=game.thread_id,
+                photo=q["image_url"],
+            )
+        except Exception as e:
+            print(f"[game] image failed: {e}", flush=True)
 
-    correct_idx = q["correct"] - 1
-    explanation = f"Правильный ответ: {poll_options[correct_idx]}"[:200]
+    q_text = _format_numbered(q["text"], game.current_idx + 1, 300)
+    opt_texts = [
+        _format_numbered(o["text"], i + 1, 100)
+        for i, o in enumerate(options)
+    ]
 
-    # Компенсируем сетевую задержку: на клиенте таймер стартует с нужного значения
+    duration = q["duration"]
     extra = 4
-    open_period = max(5, min(600, state.time_per_question + extra))
+    open_period = max(5, min(600, duration + extra))
 
     t0 = time.monotonic()
     msg = await context.bot.send_poll(
-        chat_id=state.chat_id,
-        message_thread_id=state.thread_id,
-        question=question_text,
-        options=poll_options,
-        type=Poll.QUIZ,
-        correct_option_id=correct_idx,
+        chat_id=game.chat_id,
+        message_thread_id=game.thread_id,
+        question=q_text,
+        options=opt_texts,
         is_anonymous=False,
+        type=Poll.REGULAR,
+        allows_revoting=False,
+        hide_results_until_closes=True,
         open_period=open_period,
-        explanation=explanation,
     )
     elapsed = time.monotonic() - t0
-
     sleep_time = max(1.0, open_period - elapsed)
-    state.current_timer_sleep = sleep_time
+    game.current_timer_sleep = sleep_time
     print(
-        f"[poll] open_period={open_period}s elapsed={elapsed:.2f}s sleep={sleep_time:.2f}s",
+        f"[poll] q_idx={game.current_idx} open_period={open_period}s "
+        f"elapsed={elapsed:.2f}s sleep={sleep_time:.2f}s",
         flush=True,
     )
 
-    state.message_id = msg.message_id
-    state.poll_id = msg.poll.id
-    state.question_started_at = time.monotonic()
-    state.answered = set()
-    state.current_answers = {}
-    state.revealing = False
-
-    poll_map = context.bot_data.setdefault("poll_map", {})
-    poll_map[msg.poll.id] = state
-
-    state.timer_task = asyncio.create_task(_question_timer(context, state))
+    game.poll_id = msg.poll.id
+    game.poll_message_id = msg.message_id
+    game.question_started_at = time.monotonic()
+    game.current_answers = {}
+    context.bot_data.setdefault("poll_map", {})[msg.poll.id] = game
+    game.timer_task = asyncio.create_task(_question_timer(context, game))
 
 
-async def _question_timer(context: ContextTypes.DEFAULT_TYPE, state: GameState) -> None:
+async def _question_timer(context: ContextTypes.DEFAULT_TYPE, game: ActiveGame) -> None:
     try:
-        await asyncio.sleep(state.current_timer_sleep)
+        await asyncio.sleep(game.current_timer_sleep)
     except asyncio.CancelledError:
         return
-    if state.finished or state.revealing:
+    if game.finished or game.stopping:
         return
-    await _reveal(context, state)
+    await _close_question(context, game)
 
-
-async def _delayed_reveal(
-    context: ContextTypes.DEFAULT_TYPE, state: GameState, delay: float = 0.8
-) -> None:
-    await asyncio.sleep(delay)
-    if state.finished or state.revealing:
-        return
-    await _reveal(context, state)
-
-
-# ---------- Ответ игрока (PollAnswer) ----------
 
 async def on_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     answer = update.poll_answer
@@ -494,235 +227,201 @@ async def on_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     poll_map = context.bot_data.get("poll_map") or {}
-    state: GameState | None = poll_map.get(answer.poll_id)
-    if not state or state.finished or state.revealing:
+    game: ActiveGame | None = poll_map.get(answer.poll_id)
+    if not game or game.finished or game.stopping:
         return
 
     tg_id = answer.user.id
-    if tg_id in state.answered:
+    if tg_id in game.current_answers:
         return
 
-    chosen = answer.option_ids[0] + 1
-    time_ms = int((time.monotonic() - state.question_started_at) * 1000)
-    state.answered.add(tg_id)
-    state.current_answers[tg_id] = (chosen, time_ms)
+    chosen_idx = answer.option_ids[0]
+    options = game.questions[game.current_idx]["options"]
+    if chosen_idx < 0 or chosen_idx >= len(options):
+        return
 
-    if tg_id not in state.players:
+    chosen_opt = options[chosen_idx]
+    time_ms = int((time.monotonic() - game.question_started_at) * 1000)
+    game.current_answers[tg_id] = (chosen_opt["id"], time_ms)
+
+    if tg_id not in game.participants:
         u = answer.user
-        name = u.full_name or (f"@{u.username}" if u.username else str(tg_id))
-        state.players[tg_id] = PlayerState(tg_id=tg_id, display_name=name)
+        full_name = u.full_name or (u.first_name or str(tg_id))
+        game.participants[tg_id] = {
+            "username": u.username,
+            "full_name": full_name,
+        }
 
     await ensure_user(answer.user)
 
-    if state.chat_id > 0:
-        if state.timer_task and not state.timer_task.done():
-            state.timer_task.cancel()
-        asyncio.create_task(_delayed_reveal(context, state, delay=0.8))
 
-
-# ---------- Итог вопроса ----------
-
-async def _reveal(context: ContextTypes.DEFAULT_TYPE, state: GameState) -> None:
-    if state.finished or state.revealing:
+async def _close_question(context: ContextTypes.DEFAULT_TYPE, game: ActiveGame) -> None:
+    if game.finished:
         return
-    state.revealing = True
 
-    poll_map = context.bot_data.get("poll_map")
-    if state.poll_id and poll_map:
-        poll_map.pop(state.poll_id, None)
-
-    if state.message_id:
+    if game.poll_id and game.poll_message_id:
         try:
             await context.bot.stop_poll(
-                chat_id=state.chat_id,
-                message_id=state.message_id,
+                chat_id=game.chat_id,
+                message_id=game.poll_message_id,
             )
         except BadRequest:
             pass
+        (context.bot_data.get("poll_map") or {}).pop(game.poll_id, None)
 
-    q = state.questions[state.current_idx]
-    correct = q["correct"]
+    game.question_answers[game.current_idx] = dict(game.current_answers)
 
-    for tg_id, (chosen, ms) in state.current_answers.items():
-        if chosen == correct:
-            p = state.players[tg_id]
-            p.score += 1
-            p.total_time_ms += ms
+    q = game.questions[game.current_idx]
+    options = q["options"]
+    correct_idx = None
+    for i, o in enumerate(options):
+        if o["is_correct"]:
+            correct_idx = i
+            break
 
-    await asyncio.sleep(3)
-    if state.finished:
+    if correct_idx is not None:
+        correct_text = options[correct_idx]["text"]
+        await context.bot.send_message(
+            chat_id=game.chat_id,
+            message_thread_id=game.thread_id,
+            text=f"Правильный ответ: {correct_idx + 1}. {correct_text}",
+        )
+
+    if game.stopping:
+        await _finish_game(context, game, stopped=True)
         return
 
-    state.current_idx += 1
-    state.revealing = False
-    if state.current_idx >= len(state.questions):
-        await _finish(context, state)
+    await asyncio.sleep(1)
+
+    game.current_idx += 1
+    game.poll_id = None
+    game.poll_message_id = None
+
+    if game.current_idx >= len(game.questions):
+        await _finish_game(context, game, stopped=False)
     else:
-        await _show_question(context, state)
+        await _show_question(context, game)
 
 
-# ---------- Финал ----------
-
-async def _finish(context: ContextTypes.DEFAULT_TYPE, state: GameState) -> None:
-    if state.finished:
+async def _finish_game(context: ContextTypes.DEFAULT_TYPE, game: ActiveGame,
+                       stopped: bool = False) -> None:
+    if game.finished:
         return
-    state.finished = True
+    game.finished = True
 
-    poll_map = context.bot_data.get("poll_map")
-    if state.poll_id and poll_map:
-        poll_map.pop(state.poll_id, None)
+    played_indices = sorted(game.question_answers.keys())
 
-    players = sorted(
-        state.players.values(),
-        key=lambda p: (-p.score, p.total_time_ms, p.tg_id),
-    )
+    stats = []
+    for tg_id, info in game.participants.items():
+        correct_count = 0
+        total_time_ms = 0
+        for idx in played_indices:
+            q = game.questions[idx]
+            ans = game.question_answers[idx].get(tg_id)
+            if ans is None:
+                total_time_ms += q["duration"] * 1000
+            else:
+                opt_id, ms = ans
+                total_time_ms += ms
+                correct_opt = next((o for o in q["options"] if o["is_correct"]), None)
+                if correct_opt and opt_id == correct_opt["id"]:
+                    correct_count += 1
+        stats.append((tg_id, info, correct_count, total_time_ms))
 
-    lines = [f"🏁 Квиз «{state.quiz_title}» завершён!", ""]
-    if not players:
-        lines.append("Никто не набрал очков 😅")
+    stats.sort(key=lambda x: (-x[2], x[3], x[0]))
+
+    lines = ["Итоги викторины:"]
+    if not stats:
+        lines.append("Никто не участвовал.")
     else:
-        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
-        for i, p in enumerate(players[:15], start=1):
-            m = medals.get(i, f"{i}.")
-            lines.append(f"{m} {p.display_name} — {p.score} очк.")
+        for i, (tg_id, info, correct_count, _total_time) in enumerate(stats, start=1):
+            uname = info.get("username")
+            full_name = info.get("full_name") or str(tg_id)
+            if uname:
+                name_part = f"@{uname} ({full_name})"
+            else:
+                name_part = full_name
+            lines.append(f"{i}. {name_part} ({correct_count})")
 
     await context.bot.send_message(
-        chat_id=state.chat_id,
-        message_thread_id=state.thread_id,
+        chat_id=game.chat_id,
+        message_thread_id=game.thread_id,
         text="\n".join(lines),
     )
-    await _persist_game(state, players)
-    context.chat_data.pop("game", None)
+
+    try:
+        async with session_scope() as s:
+            await s.execute(
+                update(Game)
+                .where(Game.id == game.game_id)
+                .values(status="finished", finished_at=func.now())
+            )
+            for tg_id, info, correct_count, total_time_ms in stats:
+                s.add(GameParticipant(
+                    game_id=game.game_id,
+                    tg_id=tg_id,
+                    username=info.get("username"),
+                    full_name=info.get("full_name") or str(tg_id),
+                    correct_count=correct_count,
+                    total_time_ms=total_time_ms,
+                ))
+            for idx in played_indices:
+                q = game.questions[idx]
+                correct_opt = next((o for o in q["options"] if o["is_correct"]), None)
+                for tg_id, (opt_id, ms) in game.question_answers[idx].items():
+                    is_corr = bool(correct_opt and opt_id == correct_opt["id"])
+                    s.add(GameAnswer(
+                        game_id=game.game_id,
+                        question_id=q["id"],
+                        tg_id=tg_id,
+                        chosen_option_id=opt_id,
+                        is_correct=is_corr,
+                        time_ms=ms,
+                    ))
+    except Exception as e:
+        print(f"[game] persist error: {e}", flush=True)
+
+    context.chat_data.pop("active_game", None)
 
 
-# ---------- /stop и /skip ----------
+async def cmd_stop_game(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    user = update.effective_user
 
-async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    state: GameState | None = context.chat_data.get("game")
-    if not state or state.finished:
-        await update.message.reply_text("Нет активного квиза.")
+    game: ActiveGame | None = context.chat_data.get("active_game")
+    if not game or game.finished:
+        await update.effective_message.reply_text("Нет активной викторины.")
         return
 
-    user_id = update.effective_user.id
-    if user_id != state.started_by and not is_admin(user_id):
-        await update.message.reply_text("Остановить квиз может только запустивший или админ.")
+    if user.id != game.started_by and not await is_chat_admin_or_bot_admin(update):
+        await update.effective_message.reply_text(
+            "Остановить викторину может только запустивший или администратор группы."
+        )
         return
 
-    state.finished = True
-    if state.timer_task and not state.timer_task.done():
-        state.timer_task.cancel()
+    game.stopping = True
+    if game.timer_task and not game.timer_task.done():
+        game.timer_task.cancel()
 
-    poll_map = context.bot_data.get("poll_map")
-    if state.poll_id and poll_map:
-        poll_map.pop(state.poll_id, None)
-
-    if state.message_id:
+    if game.poll_id and game.poll_message_id:
         try:
             await context.bot.stop_poll(
-                chat_id=state.chat_id, message_id=state.message_id
+                chat_id=game.chat_id,
+                message_id=game.poll_message_id,
             )
         except BadRequest:
             pass
+        (context.bot_data.get("poll_map") or {}).pop(game.poll_id, None)
 
-    context.chat_data.pop("game", None)
-    await update.message.reply_text("🛑 Квиз остановлен.")
+    if game.poll_id:
+        game.question_answers[game.current_idx] = dict(game.current_answers)
 
+    await _finish_game(context, game, stopped=True)
 
-async def cmd_skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    state: GameState | None = context.chat_data.get("game")
-    if not state or state.finished or state.revealing:
-        await update.message.reply_text("Нет активного вопроса.")
-        return
-
-    user_id = update.effective_user.id
-    if user_id != state.started_by and not is_admin(user_id):
-        await update.message.reply_text("Пропустить вопрос может только запустивший или админ.")
-        return
-
-    if state.timer_task and not state.timer_task.done():
-        state.timer_task.cancel()
-    await _reveal(context, state)
-
-
-# ---------- /top ----------
-
-async def cmd_top(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if context.args:
-        try:
-            quiz_id = int(context.args[0])
-        except ValueError:
-            await update.message.reply_text("Использование: /top <quiz_id>")
-            return
-        await _show_top(update.message, quiz_id, edit=False)
-        return
-
-    quizzes = await _list_quizzes()
-    if not quizzes:
-        await update.message.reply_text("Квизов нет.")
-        return
-    await update.message.reply_text(
-        "Выбери квиз для таблицы лидеров:",
-        reply_markup=_top_quizzes_kb(quizzes),
-    )
-
-
-async def on_top_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    await q.answer()
-    quiz_id = int(q.data.split(":")[1])
-    await _show_top(q.message, quiz_id, edit=True)
-
-
-async def _show_top(message, quiz_id: int, edit: bool) -> None:
-    async with session_scope() as s:
-        quiz = await s.scalar(select(Quiz).where(Quiz.id == quiz_id))
-        if not quiz:
-            text_out = "Квиз не найден."
-        else:
-            stmt = text("""
-                SELECT tg_id, display_name, score, total_time_ms FROM (
-                    SELECT DISTINCT ON (gp.tg_id)
-                        gp.tg_id, gp.display_name, gp.score, gp.total_time_ms
-                    FROM game_players gp
-                    JOIN games g ON g.id = gp.game_id
-                    WHERE g.quiz_id = :qid
-                    ORDER BY gp.tg_id, gp.score DESC, gp.total_time_ms ASC
-                ) sub
-                ORDER BY score DESC, total_time_ms ASC
-                LIMIT 10
-            """)
-            rows = (await s.execute(stmt, {"qid": quiz_id})).all()
-            if not rows:
-                text_out = f"🏆 Топ «{quiz.title}»: пока пусто."
-            else:
-                lines = [f"🏆 Топ-10 · «{quiz.title}»", ""]
-                medals = {1: "🥇", 2: "🥈", 3: "🥉"}
-                for i, row in enumerate(rows, start=1):
-                    _, name, score, _ms = row
-                    m = medals.get(i, f"{i}.")
-                    lines.append(f"{m} {name} — {score} очк.")
-                text_out = "\n".join(lines)
-
-    if edit:
-        try:
-            await message.edit_text(text_out)
-        except BadRequest:
-            await message.reply_text(text_out)
-    else:
-        await message.reply_text(text_out)
-
-
-# ---------- Регистрация ----------
 
 def register_game_handlers(app: Application) -> None:
-    app.add_handler(CommandHandler("quiz", cmd_quiz))
-    app.add_handler(CommandHandler("set_topic", cmd_set_topic))
-    app.add_handler(CommandHandler("unset_topic", cmd_unset_topic))
-    app.add_handler(CommandHandler("stop", cmd_stop))
-    app.add_handler(CommandHandler("skip", cmd_skip))
-    app.add_handler(CommandHandler("top", cmd_top))
-    app.add_handler(CallbackQueryHandler(on_quiz_start, pattern=r"^quiz_start:"))
-    app.add_handler(CallbackQueryHandler(on_quiz_go, pattern=r"^quiz_go:"))
-    app.add_handler(CallbackQueryHandler(on_quiz_cancel, pattern=r"^quiz_cancel$"))
-    app.add_handler(CallbackQueryHandler(on_top_pick, pattern=r"^top:"))
     app.add_handler(PollAnswerHandler(on_poll_answer))
+    app.add_handler(CommandHandler("stop", cmd_stop_game))
+    app.add_handler(
+        MessageHandler(filters.Regex(r"^/стоп(@\w+)?(\s|$)"), cmd_stop_game)
+    )
