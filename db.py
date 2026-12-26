@@ -178,6 +178,18 @@ class GameParticipant(Base):
     total_time_ms: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class UserState(Base):
+    __tablename__ = "user_states"
+    tg_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    selected_quiz_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    selected_question_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    selected_option_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    awaiting: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    list_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    list_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
+    list_page: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    
 class GameAnswer(Base):
     __tablename__ = "game_answers"
     __table_args__ = (UniqueConstraint("game_id", "question_id", "tg_id", name="uq_ga_game_q_tg"),)
