@@ -27,20 +27,25 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat.type == "private":
         await update.message.reply_text(
             "👋 Привет!\n\n"
-            "Запуск викторин — в группе командой /викторины.\n"
+            "Запуск викторин — в группе командой /quizzes (или текстом /викторины).\n"
             "Управление викторинами (создание, вопросы, ответы) появится в следующих обновлениях."
         )
     else:
         await update.message.reply_text(
             "👋 Бот готов к викторинам.\n"
-            "Администратор может запустить игру командой /викторины."
+            "Администратор может запустить игру командой /quizzes или текстом /викторины."
         )
 
 
 def build_tg_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler(["викторины", "quizzes"], cmd_quizzes_group))
+    # Латинская команда — для меню Telegram и корректной работы CommandHandler
+    app.add_handler(CommandHandler("quizzes", cmd_quizzes_group))
+    # Кириллический триггер — обрабатываем как обычный текст
+    app.add_handler(
+        MessageHandler(filters.Regex(r"^/викторины(@\w+)?(\s|$)"), cmd_quizzes_group)
+    )
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(on_gq_callback, pattern=r"^gq:"))
     app.add_handler(
