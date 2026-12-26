@@ -261,8 +261,16 @@ async def on_gq_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         except Exception:
             pass
 
-        from game import start_quiz_game
-        await start_quiz_game(update, context, quiz_id, thread_id)
+                from game import start_quiz_game
+        try:
+            await start_quiz_game(update, context, quiz_id, thread_id)
+        except Exception as e:
+            print(f"[groups] start_quiz_game error: {e!r}", flush=True)
+            await context.bot.send_message(
+                chat_id=chat.id,
+                message_thread_id=thread_id,
+                text="Не удалось запустить викторину. Попробуйте ещё раз.",
+            )
         return
 
     await q.answer()
