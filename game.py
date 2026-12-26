@@ -245,6 +245,8 @@ async def _show_question(context: ContextTypes.DEFAULT_TYPE, game: ActiveGame) -
             is_anonymous=False,
             type=Poll.REGULAR,
             open_period=open_period,
+            allows_revoting=False,
+            hide_results_until_closes=True,
         )
     except Exception as e:
         print(f"[game] send_poll failed: {e!r}", flush=True)
@@ -319,6 +321,9 @@ async def _close_question(context: ContextTypes.DEFAULT_TYPE, game: ActiveGame) 
     if game.finished:
         return
 
+    if game.poll_id:
+        (context.bot_data.get("poll_map") or {}).pop(game.poll_id, None)
+
     if game.poll_id and game.poll_message_id:
         try:
             await context.bot.stop_poll(
@@ -327,7 +332,6 @@ async def _close_question(context: ContextTypes.DEFAULT_TYPE, game: ActiveGame) 
             )
         except BadRequest:
             pass
-        (context.bot_data.get("poll_map") or {}).pop(game.poll_id, None)
 
     game.question_answers[game.current_idx] = dict(game.current_answers)
 
@@ -453,6 +457,9 @@ async def force_stop_active_game(context: ContextTypes.DEFAULT_TYPE, chat_id: in
     if active.timer_task and not active.timer_task.done():
         active.timer_task.cancel()
 
+    if active.poll_id:
+        (context.bot_data.get("poll_map") or {}).pop(active.poll_id, None)
+
     if active.poll_id and active.poll_message_id:
         try:
             await context.bot.stop_poll(
@@ -461,7 +468,6 @@ async def force_stop_active_game(context: ContextTypes.DEFAULT_TYPE, chat_id: in
             )
         except BadRequest:
             pass
-        (context.bot_data.get("poll_map") or {}).pop(active.poll_id, None)
         active.question_answers[active.current_idx] = dict(active.current_answers)
 
     await _close_question(context, active)
