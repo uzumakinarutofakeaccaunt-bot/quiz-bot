@@ -13,7 +13,7 @@ from game import cancel_active_games_on_startup, register_game_handlers
 from groups import (
     cmd_quizzes_group, on_gq_callback, on_my_chat_member, track_topic,
 )
-from utils import ensure_user
+from private_menu import register_private_handlers
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -23,24 +23,11 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await ensure_user(update.effective_user)
-    if update.effective_chat.type == "private":
-        await update.message.reply_text(
-            "👋 Привет!\n\n"
-            "Запуск викторин — в группе командой /quizzes (или текстом /викторины).\n"
-            "Остановка — /stop или /стоп."
-        )
-    else:
-        await update.message.reply_text(
-            "👋 Бот готов к викторинам.\n"
-            "Администратор может запустить игру командой /quizzes или текстом /викторины."
-        )
-
-
 def build_tg_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", cmd_start))
+
+    register_private_handlers(app)
+
     app.add_handler(CommandHandler("quizzes", cmd_quizzes_group))
     app.add_handler(
         MessageHandler(filters.Regex(r"^/викторины(@\w+)?(\s|$)"), cmd_quizzes_group)
@@ -84,7 +71,7 @@ async def main() -> None:
     await tg_app.initialize()
     await tg_app.start()
     await tg_app.updater.start_polling(drop_pending_updates=True)
-    print("[boot] bot is running (Step 3: game engine)", flush=True)
+    print("[boot] bot is running (Step 4: private quiz cabinet)", flush=True)
 
     try:
         await asyncio.Event().wait()
