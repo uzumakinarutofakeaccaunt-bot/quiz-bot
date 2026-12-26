@@ -159,6 +159,20 @@ def _decode_bytes(data: bytes) -> str:
     raise ValueError("Не удалось определить кодировку файла.")
 
 
+def _fix_broken_quotes(s: str) -> str:
+    s = re.sub(
+        r'(^|[^А-Яа-яЁёA-Za-z0-9])\?([^?]+)\?\?',
+        r'\1«\2»?',
+        s,
+    )
+    s = re.sub(
+        r'(^|[^А-Яа-яЁёA-Za-z0-9])\?([^?]+)\?',
+        r'\1«\2»',
+        s,
+    )
+    return s
+
+
 def _parse_structured_rows(rows: list[list[str]]) -> list[dict]:
     if not rows:
         return []
@@ -185,13 +199,14 @@ def _parse_structured_rows(rows: list[list[str]]) -> list[dict]:
     for row in rows[1:]:
         if not row or all(v is None or str(v).strip() == "" for v in row):
             continue
-        q_text = str(row[q_idx]).strip() if q_idx < len(row) and row[q_idx] is not None else ""
+        raw_q = str(row[q_idx]).strip() if q_idx < len(row) and row[q_idx] is not None else ""
+        q_text = _fix_broken_quotes(raw_q)
         if not q_text:
             continue
         opts = []
         for oi in opt_indices:
             if oi < len(row) and row[oi] is not None and str(row[oi]).strip() != "":
-                opts.append(str(row[oi]).strip())
+                opts.append(_fix_broken_quotes(str(row[oi]).strip()))
         if len(opts) < 2 or len(opts) > 10:
             raise ValueError(f"Вопрос «{q_text[:40]}…»: должно быть от 2 до 10 вариантов ответа.")
         if len(q_text) > 290:
@@ -249,7 +264,7 @@ def _parse_file_questions(filename: str, data: bytes) -> list[dict]:
     # Простой режим по ТЗ: 1 строка = текст вопроса
     result = []
     for idx, ln in enumerate(lines, start=1):
-        s = ln.strip()
+        s = _fix_broken_quotes(ln.strip())
         if len(s) > 290:
             raise ValueError(f"Строка {idx}: слишком длинный текст вопроса (макс. 290).")
         result.append({"text": s, "options": []})
@@ -860,6 +875,7 @@ async def on_private_document(update: Update, context: ContextTypes.DEFAULT_TYPE
         if raw.startswith("+"):
             is_correct = True
             raw = raw[1:].strip()
+        raw = _fix_broken_quotes(raw)
         if not raw:
             await update.message.reply_text(f"Строка {idx}: пустой текст варианта ответа.")
             return
